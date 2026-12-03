@@ -137,6 +137,7 @@ stateDiagram-v2
 | `refused` (rifiuto del modello) | no | **sì** |
 | `resume_rejected` (dopo il retry interno) | no | sì |
 | `workspace_error` (git, snapshot, permessi) | no | no |
+| `asset_unavailable` (skill non scaricabili per un errore transitorio, dopo i retry interni del daemon) | sì | no |
 | `policy_denied` (la policy ha bloccato un'azione indispensabile) | no | no |
 | `cancelled_by_user` | — (usare `cancel-ack`) | no |
 

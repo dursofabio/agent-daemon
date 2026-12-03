@@ -158,7 +158,7 @@ Proposta:
 ## 4. workspace
 
 **Layout:**
-- `<root>/<workspace>-<coda-id>/<CHIAVE-ISSUE>-<coda-id>/` con dentro `workdir/`, `logs/`, la home del provider (es. `CODEX_HOME`), `.task_owner`, `.task_lock`.
+- `<root>/<workspace>-<coda-id>/<CHIAVE-ISSUE>-<coda-id-subject>-<coda-id-agente>/` (una cartella per agente: due agenti sullo stesso subject non si bloccano) con dentro `workdir/`, `logs/`, la home del provider (es. `CODEX_HOME`), `.task_owner`, `.task_lock`.
 - Si usa la **coda** dell'UUIDv7, perché l'inizio è un timestamp condiviso da run create insieme.
 - Il path deciso alla prima run viene congelato, così rinominare la issue non sposta la cartella.
 

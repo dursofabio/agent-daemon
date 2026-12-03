@@ -12,6 +12,15 @@
 //	           lease released; returns the branch to report
 //	GC       → periodic cleanup of finished run folders
 //
+// Each agent working on a subject has its own run folder (layout key: scope,
+// subject, agent), so two agents on the same subject run side by side.
+//
+// In local mode a new branch starts from a snapshot of the developer's
+// current state (staged, unstaged and untracked files, minus ignored ones),
+// not from repos[].base_ref: base_ref is used only when the daemon opts in
+// with PrepareInput.FromBaseRef. Untracked files that look like secrets stop
+// the snapshot (worktree.ErrSnapshotSecret).
+//
 // Every run folder keeps a small record (<state>/run.json) with what the
 // later steps need without the assignment: the repository, the branch, the
 // head at the start of the run and the files the injector created.
@@ -25,6 +34,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/dursofabio/agent-daemon/arp"
 	"github.com/dursofabio/agent-daemon/workspace/assets"
 	"github.com/dursofabio/agent-daemon/workspace/gitx"
 	"github.com/dursofabio/agent-daemon/workspace/layout"
@@ -32,7 +42,9 @@ import (
 )
 
 // ErrWorkspace is matched (errors.Is) by every error of Prepare and Finalize
-// except context cancellation. It maps to failure_reason workspace_error.
+// except context cancellation. Use FailureReason to pick the failure_reason:
+// most map to workspace_error, skills that could not be downloaded because of
+// transient failures (assets.ErrUnavailable) to asset_unavailable.
 var ErrWorkspace = worktree.ErrWorkspace
 
 // kind is a sentinel of this package that also matches ErrWorkspace.
@@ -48,17 +60,38 @@ var (
 	// ErrUnsupported: a workspace mode, or an MCP config format for the
 	// provider, that this daemon does not implement.
 	ErrUnsupported error = &kind{"unsupported workspace request"}
-	// ErrFolderBusy: the subject's run folder is held by another live run
-	// (e.g. another agent working on the same subject).
+	// ErrFolderBusy: the agent's run folder for the subject is held by
+	// another live run of the same agent (other agents have their own).
 	ErrFolderBusy error = &kind{"run folder busy"}
 	// ErrInvalid: the assignment is missing a field the workspace needs.
 	ErrInvalid error = &kind{"invalid assignment"}
 )
 
 // IsWorkspaceError reports whether err should be reported as
-// failure_reason workspace_error (arp.FailWorkspaceError).
+// failure_reason workspace_error (arp.FailWorkspaceError). It is false for
+// asset_unavailable errors, which still match ErrWorkspace: it is
+// FailureReason(err) == arp.FailWorkspaceError.
 func IsWorkspaceError(err error) bool {
-	return err != nil && errors.Is(err, ErrWorkspace)
+	return FailureReason(err) == arp.FailWorkspaceError
+}
+
+// FailureReason maps an error of this package to the failure_reason to
+// report (ARP §5): arp.FailAssetUnavailable when skills could not be
+// downloaded because of transient failures after the internal retries
+// (retryable, does not poison the session), arp.FailWorkspaceError for every
+// other workspace error. It returns "" for nil, for context cancellation and
+// for errors that do not come from this package.
+func FailureReason(err error) arp.FailureReason {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, assets.ErrUnavailable):
+		return arp.FailAssetUnavailable
+	case errors.Is(err, ErrWorkspace):
+		return arp.FailWorkspaceError
+	default:
+		return ""
+	}
 }
 
 // Error wraps a failure of this package with the operation it concerns.
@@ -107,6 +140,17 @@ type Config struct {
 	SkillCacheDir string
 	Fetcher       assets.Fetcher
 	SkillLimits   assets.Limits // default assets.DefaultLimits
+	// SkillRetry retries transient skill download failures; zero fields
+	// take the assets defaults (3 attempts, short backoff with jitter).
+	SkillRetry assets.Retry
+	// MaxUntrackedFiles and MaxUntrackedBytes bound the snapshot of the
+	// developer's untracked files and what Finalize auto-commits; default
+	// worktree.DefaultMaxUntrackedFiles/Bytes.
+	MaxUntrackedFiles int
+	MaxUntrackedBytes int64
+	// SecretPatterns is the secret denylist of snapshot and finalize: nil
+	// means worktree.DefaultSecretPatterns(), an empty slice disables it.
+	SecretPatterns []string
 	// Repos maps repos[].key to the developer's local checkout. It belongs
 	// to the daemon configuration, never to the server.
 	Repos map[string]string
@@ -158,6 +202,9 @@ func New(cfg Config) (*Manager, error) {
 	if m.cfg.LeaseWait <= 0 {
 		m.cfg.LeaseWait = DefaultLeaseWait
 	}
+	if err := worktree.CheckSecretPatterns(cfg.SecretPatterns); err != nil {
+		return nil, fmt.Errorf("workspace: %w", err)
+	}
 	if m.cfg.ProviderHomeEnv == nil {
 		m.cfg.ProviderHomeEnv = map[string]string{"codex": "CODEX_HOME"}
 	}
@@ -167,7 +214,10 @@ func New(cfg Config) (*Manager, error) {
 	}
 	l.SetClock(m.now)
 	m.layout = l
-	m.wt = worktree.New(worktree.Config{Git: m.git, Identity: m.id})
+	m.wt = worktree.New(worktree.Config{
+		Git: m.git, Identity: m.id, SecretPatterns: cfg.SecretPatterns,
+		MaxUntrackedFiles: cfg.MaxUntrackedFiles, MaxUntrackedBytes: cfg.MaxUntrackedBytes,
+	})
 	if cfg.Fetcher != nil {
 		if cfg.SkillCacheDir == "" {
 			cfg.SkillCacheDir = filepath.Join(l.Root(), ".skills")
@@ -179,6 +229,7 @@ func New(cfg Config) (*Manager, error) {
 		if m.cache, err = assets.NewCache(cfg.SkillCacheDir, cfg.Fetcher, lim); err != nil {
 			return nil, fmt.Errorf("workspace: %w", err)
 		}
+		m.cache.SetRetry(cfg.SkillRetry)
 	}
 	return m, nil
 }

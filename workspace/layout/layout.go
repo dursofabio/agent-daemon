@@ -1,7 +1,7 @@
 // Package layout decides where the files of a subject (an issue, a story...)
 // live on disk, and who owns them.
 //
-//	<root>/<workspace>-<tail>/<ISSUE-KEY>-<tail>/
+//	<root>/<workspace>-<tail>/<ISSUE-KEY>-<subject-tail>-<agent-tail>/
 //	    workdir/        the agent's working directory (a linked worktree)
 //	    logs/
 //	    home/<provider> provider home (e.g. CODEX_HOME)
@@ -12,8 +12,12 @@
 // The tail is the end of the UUID: a UUIDv7 starts with a timestamp shared by
 // everything created in the same millisecond, the end is random.
 //
-// The path chosen at the first run of a subject is frozen in an index under
-// <root>/.index: renaming the issue never moves the folder.
+// Every agent gets its own folder: two agents working on the same subject
+// never share a worktree, a lease or the injected files. A run folder is
+// keyed on (scope, subject, agent).
+//
+// The path chosen at the first run of an agent on a subject is frozen in an
+// index under <root>/.index: renaming the issue never moves the folder.
 //
 // This package never deletes a run folder that still has content; deletion is
 // a GC decision (package gc) taken while holding the folder's lock.
@@ -68,10 +72,12 @@ type Subject struct {
 	Key  string `json:"key,omitempty"`
 }
 
-// Entry is one frozen mapping subject → run folder.
+// Entry is one frozen mapping (subject, agent) → run folder.
 type Entry struct {
-	Scope     Scope     `json:"scope"`
-	Subject   Subject   `json:"subject"`
+	Scope   Scope   `json:"scope"`
+	Subject Subject `json:"subject"`
+	// AgentID is the agent the folder belongs to (agent.id of the assignment).
+	AgentID   string    `json:"agent_id"`
 	Rel       string    `json:"rel"` // relative to the root, slash-separated
 	CreatedAt time.Time `json:"created_at"`
 
@@ -122,12 +128,12 @@ func (l *Layout) SetClock(now func() time.Time) { l.now = now }
 // Root returns the canonical root.
 func (l *Layout) Root() string { return l.root }
 
-// Resolve returns the run folder of a subject, creating it (and freezing its
-// path) at the first call. Later calls return the same path even if the key
-// or the scope name changed.
-func (l *Layout) Resolve(scope Scope, sub Subject) (Entry, error) {
-	if scope.ID == "" || sub.ID == "" || sub.Type == "" {
-		return Entry{}, errors.New("layout: scope id, subject type and subject id are required")
+// Resolve returns the run folder of an agent on a subject, creating it (and
+// freezing its path) at the first call. Later calls return the same path even
+// if the key or the scope name changed.
+func (l *Layout) Resolve(scope Scope, sub Subject, agentID string) (Entry, error) {
+	if scope.ID == "" || sub.ID == "" || sub.Type == "" || agentID == "" {
+		return Entry{}, errors.New("layout: scope id, subject type, subject id and agent id are required")
 	}
 	unlock, err := l.lockIndex()
 	if err != nil {
@@ -135,7 +141,7 @@ func (l *Layout) Resolve(scope Scope, sub Subject) (Entry, error) {
 	}
 	defer unlock()
 
-	idx := l.indexFile(scope, sub)
+	idx := l.indexFile(scope, sub, agentID)
 	if e, err := l.readEntry(idx); err == nil {
 		// The folder may have been removed by hand: recreate it in place.
 		if err := makeRunDir(e.Dir.Path); err != nil {
@@ -151,7 +157,7 @@ func (l *Layout) Resolve(scope Scope, sub Subject) (Entry, error) {
 	if keyName == "" {
 		keyName = sub.Type
 	}
-	base := Sanitize(keyName) + "-" + Tail(sub.ID)
+	base := Sanitize(keyName) + "-" + Tail(sub.ID) + "-" + Tail(agentID)
 	if err := os.MkdirAll(filepath.Join(l.root, wsDir), 0o755); err != nil {
 		return Entry{}, fmt.Errorf("layout: %w", err)
 	}
@@ -170,7 +176,7 @@ func (l *Layout) Resolve(scope Scope, sub Subject) (Entry, error) {
 			return Entry{}, fmt.Errorf("layout: %w", err)
 		}
 	}
-	e := Entry{Scope: scope, Subject: sub, Rel: rel, CreatedAt: l.now().UTC()}
+	e := Entry{Scope: scope, Subject: sub, AgentID: agentID, Rel: rel, CreatedAt: l.now().UTC()}
 	e.Dir = RunDir{Path: filepath.Join(l.root, filepath.FromSlash(rel))}
 	if err := makeRunDir(e.Dir.Path); err != nil {
 		return Entry{}, err
@@ -185,9 +191,10 @@ func (l *Layout) Resolve(scope Scope, sub Subject) (Entry, error) {
 	return e, nil
 }
 
-// Lookup returns the frozen entry of a subject without creating anything.
-func (l *Layout) Lookup(scope Scope, sub Subject) (Entry, bool, error) {
-	e, err := l.readEntry(l.indexFile(scope, sub))
+// Lookup returns the frozen entry of an agent on a subject without creating
+// anything.
+func (l *Layout) Lookup(scope Scope, sub Subject, agentID string) (Entry, bool, error) {
+	e, err := l.readEntry(l.indexFile(scope, sub, agentID))
 	if errors.Is(err, fs.ErrNotExist) {
 		return Entry{}, false, nil
 	}
@@ -217,7 +224,7 @@ func (l *Layout) Entries() ([]Entry, error) {
 
 // Discard deletes a run folder and forgets its mapping. The caller must hold
 // the folder's lock (lk), which proves no run is using it. The folder is first
-// renamed into <root>/.trash, so a new run of the same subject gets a fresh
+// renamed into <root>/.trash, so a new run of the same agent gets a fresh
 // folder and never races with the deletion.
 func (l *Layout) Discard(e Entry, lk *Lock) error {
 	if lk == nil || lk.dir.Path != e.Dir.Path {
@@ -239,7 +246,7 @@ func (l *Layout) Discard(e Entry, lk *Lock) error {
 		unlock()
 		return fmt.Errorf("layout: %w", err)
 	}
-	err = os.Remove(l.indexFile(e.Scope, e.Subject))
+	err = os.Remove(l.indexFile(e.Scope, e.Subject, e.AgentID))
 	unlock()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("layout: %w", err)
@@ -304,8 +311,8 @@ func HasContent(d RunDir) (bool, error) {
 	return false, err
 }
 
-func (l *Layout) indexFile(scope Scope, sub Subject) string {
-	h := sha256.Sum256([]byte(scope.ID + "\x00" + sub.Type + "\x00" + sub.ID))
+func (l *Layout) indexFile(scope Scope, sub Subject, agentID string) string {
+	h := sha256.Sum256([]byte(scope.ID + "\x00" + sub.Type + "\x00" + sub.ID + "\x00" + agentID))
 	return filepath.Join(l.root, indexName, hex.EncodeToString(h[:16])+".json")
 }
 

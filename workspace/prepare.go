@@ -38,7 +38,8 @@ type PrepareInput struct {
 	// "<DaemonID>/<agent.id>".
 	Owner string
 	// FromBaseRef starts a new branch from repos[].base_ref instead of a
-	// snapshot of the developer's current state.
+	// snapshot of the developer's current state. Off by default: in local
+	// mode base_ref is ignored unless the daemon opts in here.
 	FromBaseRef bool
 }
 
@@ -87,8 +88,8 @@ func (r *Run) Apply(spec *drivers.RunSpec) {
 	maps.Copy(spec.Env, r.Env)
 }
 
-// Prepare builds the workspace of one run: the subject's run folder and its
-// lease, a linked worktree of the mapped local checkout, the brief, the
+// Prepare builds the workspace of one run: the agent's run folder for the
+// subject and its lease, a linked worktree of the mapped local checkout, the brief, the
 // skills and the MCP config. On failure everything done so far is undone.
 // Errors other than context cancellation match ErrWorkspace.
 func (m *Manager) Prepare(ctx context.Context, in PrepareInput) (*Run, error) {
@@ -108,8 +109,8 @@ func (m *Manager) prepare(ctx context.Context, in PrepareInput) (_ *Run, err err
 	if ws.Mode != arp.ModeLocalWorktree {
 		return nil, fmt.Errorf("%w: workspace mode %q", ErrUnsupported, ws.Mode)
 	}
-	if a.Run.ID == "" || ws.Branch.Name == "" {
-		return nil, fmt.Errorf("%w: run id and branch name are required", ErrInvalid)
+	if a.Run.ID == "" || ws.Branch.Name == "" || a.Agent.ID == "" {
+		return nil, fmt.Errorf("%w: run id, agent id and branch name are required", ErrInvalid)
 	}
 	// The mapping is a pure lookup: checked before anything is created.
 	repoPath := m.cfg.Repos[ws.PrimaryRepo]
@@ -135,7 +136,7 @@ func (m *Manager) prepare(ctx context.Context, in PrepareInput) (_ *Run, err err
 		sub.Key = *a.Run.Subject.Key
 	}
 
-	lease, err := m.acquire(ctx, in.Scope, sub, a.Run.ID)
+	lease, err := m.acquire(ctx, in.Scope, sub, a.Agent.ID, a.Run.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +168,7 @@ func (m *Manager) prepare(ctx context.Context, in PrepareInput) (_ *Run, err err
 	}
 
 	run.rec = &record{
-		RunID: a.Run.ID, Owner: owner, RepoKey: ws.PrimaryRepo, RepoPath: repoPath,
+		RunID: a.Run.ID, AgentID: a.Agent.ID, Owner: owner, RepoKey: ws.PrimaryRepo, RepoPath: repoPath,
 		Branch: ws.Branch.Name, WorktreeDir: dir.Workdir(),
 	}
 	if err := m.saveRecord(dir, run.rec); err != nil {
@@ -258,12 +259,13 @@ func mcpConfig(provider string, servers []arp.MCPServer, token string) ([]byte, 
 	}
 }
 
-// acquire resolves the subject's frozen run folder and takes its lease,
-// waiting a little for a busy folder and resolving again when GC moved it.
-func (m *Manager) acquire(ctx context.Context, scope layout.Scope, sub layout.Subject, runID string) (*layout.Lease, error) {
+// acquire resolves the agent's frozen run folder for the subject and takes
+// its lease, waiting a little for a busy folder and resolving again when GC
+// moved it.
+func (m *Manager) acquire(ctx context.Context, scope layout.Scope, sub layout.Subject, agentID, runID string) (*layout.Lease, error) {
 	deadline := time.Now().Add(m.cfg.LeaseWait)
 	for {
-		e, err := m.layout.Resolve(scope, sub)
+		e, err := m.layout.Resolve(scope, sub, agentID)
 		if err != nil {
 			return nil, err
 		}

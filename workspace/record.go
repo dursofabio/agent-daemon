@@ -22,6 +22,7 @@ const recordName = "run.json"
 // assignment.
 type record struct {
 	RunID    string `json:"run_id"`
+	AgentID  string `json:"agent_id,omitempty"`
 	Owner    string `json:"owner"`
 	RepoKey  string `json:"repo_key"`
 	RepoPath string `json:"repo_path"` // canonical top level once prepared

@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,6 +22,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/dursofabio/agent-daemon/arp"
 	"github.com/dursofabio/agent-daemon/workspace/inject"
@@ -31,6 +35,11 @@ const ClaudeSkillsDir = ".claude/skills"
 
 // Fetcher downloads a skill archive (tar.gz) by its SHA-256. The ARP client
 // implements it with GET arp.PathSkill(sha256) and the device token.
+//
+// Errors worth retrying (HTTP 408, 429 and 5xx, a dropped connection) should
+// wrap ErrTransient; network errors (*net.OpError, *net.DNSError, timeouts)
+// and a truncated body are recognized without it (see IsTransient). Anything
+// else (404, 403...) is permanent.
 type Fetcher interface {
 	Fetch(ctx context.Context, sha256 string) (io.ReadCloser, error)
 }
@@ -66,11 +75,74 @@ var (
 // digest.
 var ErrDigestMismatch = errors.New("assets: skill archive digest mismatch")
 
+// ErrTransient marks a Fetcher error worth retrying.
+var ErrTransient = errors.New("assets: transient error")
+
+// ErrUnavailable is matched by the error of a skill download whose transient
+// failures lasted through every attempt (failure_reason asset_unavailable).
+// The concrete error is an *UnavailableError.
+var ErrUnavailable = errors.New("assets: skill temporarily unavailable")
+
+// UnavailableError reports a skill that could not be downloaded because of
+// transient failures. Its Unwrap exposes only ErrUnavailable: the last error
+// is kept as text, so a timeout inside it is never mistaken for the caller's
+// own cancellation.
+type UnavailableError struct {
+	Digest   string
+	Attempts int
+	Last     string // message of the last failure
+}
+
+func (e *UnavailableError) Error() string {
+	return fmt.Sprintf("assets: skill %s unavailable after %d attempts: %s", e.Digest, e.Attempts, e.Last)
+}
+
+func (e *UnavailableError) Unwrap() error { return ErrUnavailable }
+
+// IsTransient reports whether a download error is worth retrying: it wraps
+// ErrTransient, is a network error or a timeout, or the body ended early.
+// Digest mismatches, oversized or unsafe archives and plain errors are not.
+func IsTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrTransient) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	var op *net.OpError
+	var dns *net.DNSError
+	return errors.As(err, &op) || errors.As(err, &dns)
+}
+
+// Retry is how a Cache retries transient download failures.
+type Retry struct {
+	// Attempts is the total number of tries; default DefaultRetryAttempts.
+	Attempts int
+	// Backoff returns the wait before try n+1 (n starts at 1); default
+	// DefaultBackoff. Tests use a function returning 0.
+	Backoff func(n int) time.Duration
+}
+
+// DefaultRetryAttempts is the default number of download tries.
+const DefaultRetryAttempts = 3
+
+// DefaultBackoff waits about 300 ms, then 600 ms..., each with ±50% jitter.
+func DefaultBackoff(n int) time.Duration {
+	d := 300 * time.Millisecond << min(max(n-1, 0), 4)
+	return d/2 + rand.N(d)
+}
+
 // Cache keeps verified skill archives by digest: <dir>/<sha256>.tar.gz.
 type Cache struct {
 	dir     string
 	fetcher Fetcher
 	limits  Limits
+	retry   Retry
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -81,12 +153,30 @@ func NewCache(dir string, f Fetcher, lim Limits) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("assets: %w", err)
 	}
-	return &Cache{dir: dir, fetcher: f, limits: lim, locks: map[string]*sync.Mutex{}}, nil
+	c := &Cache{dir: dir, fetcher: f, limits: lim, locks: map[string]*sync.Mutex{}}
+	c.SetRetry(Retry{})
+	return c, nil
+}
+
+// SetRetry replaces the retry policy (zero fields take the defaults). Call it
+// before use.
+func (c *Cache) SetRetry(r Retry) {
+	if r.Attempts <= 0 {
+		r.Attempts = DefaultRetryAttempts
+	}
+	if r.Backoff == nil {
+		r.Backoff = DefaultBackoff
+	}
+	c.retry = r
 }
 
 // Archive returns the path of the verified archive for digest, downloading
 // it on a miss. A cached file is re-hashed on every use: a corrupted or
 // tampered cache entry is dropped and fetched again.
+//
+// Transient download failures (IsTransient) are retried with backoff; when
+// every attempt fails that way the error is an *UnavailableError. The
+// caller's cancellation stops the retries and is returned as is.
 func (c *Cache) Archive(ctx context.Context, digest string) (string, error) {
 	if !digestRe.MatchString(digest) {
 		return "", fmt.Errorf("assets: invalid skill digest %q", digest)
@@ -111,14 +201,40 @@ func (c *Cache) Archive(ctx context.Context, digest string) (string, error) {
 		_ = os.Remove(p)
 	}
 
+	for n := 1; ; n++ {
+		err := c.download(ctx, digest, p)
+		if err == nil {
+			return p, nil
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return "", fmt.Errorf("assets: fetch skill %s: %w", digest, cerr)
+		}
+		if !IsTransient(err) {
+			return "", err
+		}
+		if n >= c.retry.Attempts {
+			return "", &UnavailableError{Digest: digest, Attempts: n, Last: err.Error()}
+		}
+		t := time.NewTimer(c.retry.Backoff(n))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return "", fmt.Errorf("assets: fetch skill %s: %w", digest, ctx.Err())
+		case <-t.C:
+		}
+	}
+}
+
+// download fetches digest once and moves the verified archive to p.
+func (c *Cache) download(ctx context.Context, digest, p string) error {
 	rc, err := c.fetcher.Fetch(ctx, digest)
 	if err != nil {
-		return "", fmt.Errorf("assets: fetch skill %s: %w", digest, err)
+		return fmt.Errorf("assets: fetch skill %s: %w", digest, err)
 	}
 	defer rc.Close()
 	tmp, err := os.CreateTemp(c.dir, ".dl-*")
 	if err != nil {
-		return "", fmt.Errorf("assets: %w", err)
+		return fmt.Errorf("assets: %w", err)
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	sum, err := hashReader(io.TeeReader(rc, tmp), c.limits.MaxArchiveBytes)
@@ -126,15 +242,15 @@ func (c *Cache) Archive(ctx context.Context, digest string) (string, error) {
 		err = cerr
 	}
 	if err != nil {
-		return "", fmt.Errorf("assets: download skill %s: %w", digest, err)
+		return fmt.Errorf("assets: download skill %s: %w", digest, err)
 	}
 	if sum != digest {
-		return "", fmt.Errorf("%w: want %s, got %s", ErrDigestMismatch, digest, sum)
+		return fmt.Errorf("%w: want %s, got %s", ErrDigestMismatch, digest, sum)
 	}
 	if err := os.Rename(tmp.Name(), p); err != nil {
-		return "", fmt.Errorf("assets: %w", err)
+		return fmt.Errorf("assets: %w", err)
 	}
-	return p, nil
+	return nil
 }
 
 func hashReader(r io.Reader, limit int64) (string, error) {

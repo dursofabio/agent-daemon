@@ -13,15 +13,21 @@
 //   - the baseline commit (snapshot or base ref) is pinned by a hidden ref, so
 //     the agent's work is always baseline..branch, even after the user's gc;
 //   - an existing branch is adopted only if its registered owner matches;
+//   - untracked files that look like secrets (Config.SecretPatterns) are
+//     never captured by the snapshot: the snapshot is refused instead, and
+//     the developer adds them to .gitignore or removes them;
 //   - finalize never loses work: uncommitted changes are committed on the
 //     branch or stored under a hidden leftovers ref, and on failure the
-//     worktree stays in place.
+//     worktree stays in place. New files that look like secrets, and changes
+//     over the snapshot limits, are never auto-committed: they go to the
+//     leftovers ref, which stays local.
 //
 // Lesson 18 (remote set-head --auto) concerns the repo cache of the managed
 // clone mode and is not applied here: local mode never fetches.
 package worktree
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +35,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,7 +49,8 @@ const (
 	RefLeftovers  = "refs/agentd/leftovers/"   // + branch + "/" + key
 )
 
-// Snapshot limits (architecture §4).
+// Snapshot limits (architecture §4). They also cap what finalize
+// auto-commits.
 const (
 	DefaultMaxUntrackedFiles       = 2000
 	DefaultMaxUntrackedBytes int64 = 200 << 20
@@ -56,10 +64,23 @@ type Identity struct {
 
 // Config configures a Manager.
 type Config struct {
-	Git               *gitx.Git // default gitx.New(gitx.Options{})
-	Identity          Identity  // default agentd <agentd@localhost>
-	MaxUntrackedFiles int       // default DefaultMaxUntrackedFiles
-	MaxUntrackedBytes int64     // default DefaultMaxUntrackedBytes
+	Git      *gitx.Git // default gitx.New(gitx.Options{})
+	Identity Identity  // default agentd <agentd@localhost>
+	// MaxUntrackedFiles and MaxUntrackedBytes bound the developer's untracked
+	// files in a snapshot and the agent's uncommitted changes that finalize
+	// may auto-commit.
+	MaxUntrackedFiles int   // default DefaultMaxUntrackedFiles
+	MaxUntrackedBytes int64 // default DefaultMaxUntrackedBytes
+	// SecretPatterns is the secret denylist (see DefaultSecretPatterns for
+	// the syntax). nil means DefaultSecretPatterns(); an empty, non-nil slice
+	// disables the check. Files tracked by the repository are never checked.
+	SecretPatterns []string
+}
+
+// CheckSecretPatterns reports a malformed pattern of a denylist.
+func CheckSecretPatterns(patterns []string) error {
+	_, err := newSecretMatcher(patterns)
+	return err
 }
 
 // Manager prepares, finalizes and removes run worktrees.
@@ -68,11 +89,20 @@ type Manager struct {
 	id       Identity
 	maxFiles int
 	maxBytes int64
+	secrets  secretMatcher
+	// secretsErr is a malformed Config.SecretPatterns: Prepare fails with it,
+	// finalize falls back to the defaults.
+	secretsErr error
 }
 
-// New returns a Manager.
+// New returns a Manager. A malformed Config.SecretPatterns makes every
+// Prepare fail (validate it first with CheckSecretPatterns).
 func New(cfg Config) *Manager {
 	m := &Manager{git: cfg.Git, id: cfg.Identity, maxFiles: cfg.MaxUntrackedFiles, maxBytes: cfg.MaxUntrackedBytes}
+	m.secrets, m.secretsErr = newSecretMatcher(cfg.SecretPatterns)
+	if m.secretsErr != nil {
+		m.secrets, _ = newSecretMatcher(nil)
+	}
 	if m.git == nil {
 		m.git = gitx.New(gitx.Options{})
 	}
@@ -270,6 +300,9 @@ func (m *Manager) Prepare(ctx context.Context, req PrepareRequest) (*Prepared, e
 func (m *Manager) prepare(ctx context.Context, req PrepareRequest) (*Prepared, error) {
 	if req.Owner == "" {
 		return nil, errors.New("owner is required")
+	}
+	if m.secretsErr != nil {
+		return nil, m.secretsErr
 	}
 	r, err := m.openRepo(ctx, req.RepoPath)
 	if err != nil {
@@ -533,14 +566,22 @@ func (m *Manager) privateTree(ctx context.Context, top, index, tmp string, check
 	return strings.TrimSpace(string(out)), env, nil
 }
 
+// checkUntracked refuses a snapshot whose untracked, non-ignored files
+// include secrets (all of them are listed), a symlink, or exceed the limits.
+// It runs before "git add", so nothing of a refused file is ever hashed into
+// the user's object store.
 func (m *Manager) checkUntracked(ctx context.Context, top string, env []string) error {
 	out, err := m.git.Exec(ctx, gitx.Cmd{Dir: top, Env: env,
 		Args: []string{"ls-files", "-z", "--others", "--exclude-standard"}})
 	if err != nil {
 		return err
 	}
+	names := gitx.SplitZ(out)
+	if secrets := m.secrets.filter(names); len(secrets) > 0 {
+		return &SecretError{Paths: secrets}
+	}
 	lim := &LimitError{MaxFiles: m.maxFiles, MaxBytes: m.maxBytes}
-	for _, name := range gitx.SplitZ(out) {
+	for _, name := range names {
 		lim.Files++
 		fi, err := os.Lstat(filepath.Join(top, strings.TrimSuffix(name, "/")))
 		if err != nil {
@@ -603,7 +644,9 @@ type FinalizeRequest struct {
 	Dir    string // worktree root returned by Prepare
 	Branch string
 	// AutoCommit commits uncommitted changes on the branch; otherwise they
-	// are stored under RefLeftovers+Branch+"/"+LeftoversKey.
+	// are stored under RefLeftovers+Branch+"/"+LeftoversKey. Even with
+	// AutoCommit, new files matching the secret denylist and changes over the
+	// limits (Config.MaxUntrackedFiles/Bytes) go to the leftovers ref.
 	AutoCommit bool
 	Message    string // auto-commit message; default "agentd: uncommitted changes"
 	// LeftoversKey names the leftovers ref (e.g. the run id); default a UTC
@@ -624,9 +667,19 @@ type Result struct {
 	// AutoCommit is the commit created for uncommitted changes, if any.
 	AutoCommit string
 	// LeftoversRef/Leftovers hold uncommitted changes not committed on the
-	// branch (AutoCommit off, or HEAD no longer on the branch).
+	// branch (AutoCommit off, HEAD no longer on the branch, secrets, or
+	// changes over the limits). With an AutoCommit, the leftovers commit is
+	// its child and holds just the secrets.
 	LeftoversRef string
 	Leftovers    string
+	// Secrets lists the new files (worktree-relative) matching the secret
+	// denylist: never committed on the branch, only in the leftovers ref.
+	Secrets []string
+	// OverLimit is set when AutoCommit was asked but the uncommitted changes
+	// exceed the limits: nothing was auto-committed, everything is in the
+	// leftovers ref. OverLimitReason says why.
+	OverLimit       bool
+	OverLimitReason string
 	// HeadOnBranch is false if the agent switched or detached HEAD.
 	HeadOnBranch bool
 }
@@ -692,7 +745,7 @@ func (m *Manager) finalize(ctx context.Context, req FinalizeRequest) (*Result, e
 		for _, p := range req.Exclude {
 			pathspec = append(pathspec, ":(top,exclude,literal)"+filepath.ToSlash(filepath.Clean(p)))
 		}
-		tree, _, err := m.privateTree(ctx, dir, r.index, tmp, false, pathspec)
+		tree, env, err := m.privateTree(ctx, dir, r.index, tmp, false, pathspec)
 		if err != nil {
 			return nil, err
 		}
@@ -701,43 +754,65 @@ func (m *Manager) finalize(ctx context.Context, req FinalizeRequest) (*Result, e
 			return nil, err
 		}
 		if tree != headTree {
-			if req.AutoCommit && res.HeadOnBranch {
-				msg := req.Message
-				if msg == "" {
-					msg = "agentd: uncommitted changes"
+			changes, err := m.changes(ctx, dir, headTree, tree)
+			if err != nil {
+				return nil, err
+			}
+			// Secrets: files new to HEAD (untracked, or staged by the agent)
+			// matching the denylist. Files tracked at HEAD are not checked.
+			var kept []change
+			for _, c := range changes {
+				if c.status == 'A' && m.secrets.match(c.path) {
+					res.Secrets = append(res.Secrets, c.path)
+				} else {
+					kept = append(kept, c)
 				}
-				c, err := m.commitTree(ctx, dir, tree, head, msg)
+			}
+			auto := req.AutoCommit && res.HeadOnBranch
+			if auto {
+				reason, err := m.overLimit(ctx, dir, kept)
 				if err != nil {
 					return nil, err
 				}
-				if _, err := m.git.Run(ctx, dir, "update-ref", "-m", "agentd: auto-commit", branchRef, c, head); err != nil {
+				if reason != "" {
+					res.OverLimit, res.OverLimitReason, auto = true, reason, false
+				}
+			}
+			parent := head
+			if auto {
+				commitTree := tree
+				if len(res.Secrets) > 0 {
+					if commitTree, err = m.dropFromIndex(ctx, dir, env, res.Secrets, len(head)); err != nil {
+						return nil, err
+					}
+				}
+				if commitTree != headTree {
+					msg := req.Message
+					if msg == "" {
+						msg = "agentd: uncommitted changes"
+					}
+					c, err := m.commitTree(ctx, dir, commitTree, head, msg)
+					if err != nil {
+						return nil, err
+					}
+					if _, err := m.git.Run(ctx, dir, "update-ref", "-m", "agentd: auto-commit", branchRef, c, head); err != nil {
+						return nil, err
+					}
+					res.AutoCommit, parent = c, c
+					// The private index matches the new HEAD (and keeps the
+					// skip-worktree bits): install it so status is clean. The
+					// commit is already safe, so a failure here is reported
+					// together with the result.
+					if err := installIndex(filepath.Join(tmp, "index"), r.index); err != nil {
+						idxErr = fmt.Errorf("auto-commit %s done, but the worktree index was not updated: %w", c, err)
+					}
+				}
+			}
+			if !auto || len(res.Secrets) > 0 {
+				// The full tree, secrets included: the leftovers ref is local.
+				if err := m.saveLeftovers(ctx, dir, req, tree, parent, res); err != nil {
 					return nil, err
 				}
-				res.AutoCommit = c
-				// The private index matches the new HEAD (and keeps the
-				// skip-worktree bits): install it so status is clean. The
-				// commit is already safe, so a failure here is reported
-				// together with the result.
-				if err := installIndex(filepath.Join(tmp, "index"), r.index); err != nil {
-					idxErr = fmt.Errorf("auto-commit %s done, but the worktree index was not updated: %w", c, err)
-				}
-			} else {
-				c, err := m.commitTree(ctx, dir, tree, head, "agentd: leftovers")
-				if err != nil {
-					return nil, err
-				}
-				key := req.LeftoversKey
-				if key == "" {
-					key = time.Now().UTC().Format("20060102T150405.000Z")
-				}
-				ref := RefLeftovers + req.Branch + "/" + key
-				if _, err := m.git.Run(ctx, dir, "check-ref-format", ref); err != nil {
-					return nil, fmt.Errorf("invalid leftovers key %q", key)
-				}
-				if _, err := m.git.Run(ctx, dir, "update-ref", "-m", "agentd: leftovers", ref, c); err != nil {
-					return nil, err
-				}
-				res.LeftoversRef, res.Leftovers = ref, c
 			}
 		}
 	}
@@ -747,6 +822,112 @@ func (m *Manager) finalize(ctx context.Context, req FinalizeRequest) (*Result, e
 	}
 	res.HasWork = res.Head != "" && res.Head != res.Baseline
 	return res, idxErr
+}
+
+// saveLeftovers stores tree as a child of parent under the leftovers ref.
+func (m *Manager) saveLeftovers(ctx context.Context, dir string, req FinalizeRequest, tree, parent string, res *Result) error {
+	c, err := m.commitTree(ctx, dir, tree, parent, "agentd: leftovers")
+	if err != nil {
+		return err
+	}
+	key := req.LeftoversKey
+	if key == "" {
+		key = time.Now().UTC().Format("20060102T150405.000Z")
+	}
+	ref := RefLeftovers + req.Branch + "/" + key
+	if _, err := m.git.Run(ctx, dir, "check-ref-format", ref); err != nil {
+		return fmt.Errorf("invalid leftovers key %q", key)
+	}
+	if _, err := m.git.Run(ctx, dir, "update-ref", "-m", "agentd: leftovers", ref, c); err != nil {
+		return err
+	}
+	res.LeftoversRef, res.Leftovers = ref, c
+	return nil
+}
+
+// change is one entry of a tree diff.
+type change struct {
+	status byte // A, M, T, D
+	mode   string
+	oid    string // new blob ("" for D)
+	path   string
+}
+
+// changes lists what differs between two trees (no rename detection).
+func (m *Manager) changes(ctx context.Context, dir, from, to string) ([]change, error) {
+	out, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Args: []string{"diff-tree", "-r", "-z", "--no-renames", "--raw", from, to}})
+	if err != nil {
+		return nil, err
+	}
+	f := gitx.SplitZ(out)
+	var list []change
+	for i := 0; i+1 < len(f); i += 2 {
+		// ":<old mode> <new mode> <old oid> <new oid> <status>"
+		meta := strings.Fields(strings.TrimPrefix(f[i], ":"))
+		if len(meta) != 5 || meta[4] == "" {
+			return nil, fmt.Errorf("unexpected diff-tree record %q", f[i])
+		}
+		c := change{status: meta[4][0], mode: meta[1], path: f[i+1]}
+		if c.status != 'D' {
+			c.oid = meta[3]
+		}
+		list = append(list, c)
+	}
+	return list, nil
+}
+
+// overLimit applies the snapshot limits to the changes finalize would
+// auto-commit: files added or modified, and their size. Deletions do not
+// count. It returns "" when within the limits.
+func (m *Manager) overLimit(ctx context.Context, dir string, changes []change) (string, error) {
+	var files int
+	var oids bytes.Buffer
+	for _, c := range changes {
+		if c.status == 'D' {
+			continue
+		}
+		files++
+		if c.mode != "160000" { // a submodule commit has no size here
+			oids.WriteString(c.oid + "\n")
+		}
+	}
+	var size int64
+	if oids.Len() > 0 {
+		out, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Args: []string{"cat-file", "--batch-check=%(objectsize)"}, Stdin: oids.Bytes()})
+		if err != nil {
+			return "", err
+		}
+		for _, line := range strings.Fields(string(out)) {
+			n, err := strconv.ParseInt(line, 10, 64)
+			if err != nil {
+				continue // "missing"
+			}
+			size += n
+		}
+	}
+	if files > m.maxFiles || size > m.maxBytes {
+		return fmt.Sprintf("uncommitted changes exceed the auto-commit limits: %d files, %d bytes (max %d files, %d bytes)",
+			files, size, m.maxFiles, m.maxBytes), nil
+	}
+	return "", nil
+}
+
+// dropFromIndex removes paths from the private index (env) and returns the
+// resulting tree.
+func (m *Manager) dropFromIndex(ctx context.Context, dir string, env, paths []string, oidLen int) (string, error) {
+	var info bytes.Buffer
+	zero := strings.Repeat("0", oidLen)
+	for _, p := range paths {
+		fmt.Fprintf(&info, "0 %s\t%s\x00", zero, p)
+	}
+	if _, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: env, Args: []string{"update-index", "-z", "--index-info"}, Stdin: info.Bytes()}); err != nil {
+		return "", err
+	}
+	out, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: env, Args: []string{"write-tree"}})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // installIndex replaces the worktree index through index.lock, as git does.

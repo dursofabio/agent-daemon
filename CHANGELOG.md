@@ -37,6 +37,10 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
   - Brief fra marker in `CLAUDE.md`/`AGENTS.md` con ripristino byte per byte; skill scaricate per digest ed estratte in modo sicuro; config MCP in un file 0600 con il token di run solo negli header.
   - Finalizzazione a ogni uscita: i file iniettati non arrivano mai sul branch, anche se l'agente li committa.
   - Pulizia periodica che non tocca mai il checkout dello sviluppatore né cartelle con proprietario vivo.
+  - File segreti non tracciati (`.env`, chiavi, `.netrc`…) mai inclusi: bloccano lo snapshot con un messaggio chiaro e alla chiusura finiscono nei residui locali.
+  - Limite di dimensione alla chiusura (2000 file / 200 MiB): oltre, il lavoro va nei residui invece che in un commit.
+  - Una cartella per agente: due agenti sullo stesso subject non si bloccano a vicenda.
+  - Retry interni sul download delle skill; se gli errori transitori persistono la run fallisce con `asset_unavailable`.
 - `drivers`: `RunSpec.MCPConfigFile`; il driver Claude passa a `--mcp-config` il path del file invece del JSON, così il token non finisce in argv.
 
 ### Modificato
@@ -51,6 +55,7 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
   - `dispatch_token` ammesso nell'outbox;
   - keepalive WebSocket che conta anche ping e pong;
   - branch che prosegue anche con sessione avvelenata.
+  - nuovo motivo di fallimento ritentabile `asset_unavailable`, per skill non scaricabili a causa di errori transitori.
 
 ### Rimosso
 - ARP: la precedente capability di sveglia, legata a un protocollo realtime esterno, insieme a `wake.none` e all'endpoint `POST /wake/auth`. Senza capability `wake.*` il daemon usa solo il polling.

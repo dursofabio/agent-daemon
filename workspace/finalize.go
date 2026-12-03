@@ -20,7 +20,8 @@ import (
 // FinalizeOptions says what to do with the agent's uncommitted changes.
 type FinalizeOptions struct {
 	// AutoCommit commits them on the branch; otherwise they go under the
-	// hidden leftovers ref.
+	// hidden leftovers ref. New files that look like secrets and changes
+	// over the limits are never auto-committed (see Outcome).
 	AutoCommit bool
 	// Message of the auto-commit; default "agentd: uncommitted changes".
 	Message string
@@ -37,8 +38,17 @@ type Outcome struct {
 	HasWork  bool // Head differs from Baseline
 	// AutoCommit is the commit of the uncommitted changes, if any.
 	AutoCommit string
-	// LeftoversRef/Leftovers hold uncommitted changes not on the branch.
+	// LeftoversRef/Leftovers hold uncommitted changes not on the branch. The
+	// ref is local: it is never pushed.
 	LeftoversRef, Leftovers string
+	// Secrets lists new files (worktree-relative) matching the secret
+	// denylist: kept out of the branch, saved only in the leftovers ref.
+	Secrets []string
+	// OverLimit: AutoCommit was asked but the uncommitted changes exceed the
+	// limits, so nothing was auto-committed and everything is in the
+	// leftovers ref. OverLimitReason says why. Finalize does not fail.
+	OverLimit       bool
+	OverLimitReason string
 	// Cleanup is the internal commit that removed injected files the agent
 	// had committed itself, if any.
 	Cleanup string
@@ -91,6 +101,15 @@ func (r *Run) finalize(ctx context.Context, opts FinalizeOptions) (*Outcome, err
 	if res != nil {
 		out.Head, out.HasWork, out.AutoCommit = res.Head, res.HasWork, res.AutoCommit
 		out.LeftoversRef, out.Leftovers = res.LeftoversRef, res.Leftovers
+		out.Secrets, out.OverLimit, out.OverLimitReason = res.Secrets, res.OverLimit, res.OverLimitReason
+		if len(res.Secrets) > 0 {
+			m.log.Warn("workspace: files that look like secrets kept out of the branch", "run_id", r.runID,
+				"files", res.Secrets, "ref", res.LeftoversRef)
+		}
+		if res.OverLimit {
+			m.log.Warn("workspace: uncommitted changes not auto-committed", "run_id", r.runID,
+				"reason", res.OverLimitReason, "ref", res.LeftoversRef)
+		}
 		if res.Baseline != "" {
 			out.Baseline = res.Baseline
 		}

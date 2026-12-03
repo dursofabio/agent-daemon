@@ -84,17 +84,18 @@ func (s RunStatus) Terminal() bool {
 type FailureReason string
 
 const (
-	FailRuntimeOffline  FailureReason = "runtime_offline"
-	FailRuntimeRecovery FailureReason = "runtime_recovery"
-	FailDispatchTimeout FailureReason = "dispatch_timeout"
-	FailProviderNetwork FailureReason = "provider_network"
-	FailAgentError      FailureReason = "agent_error"
-	FailAgentTimeout    FailureReason = "agent_timeout"
-	FailContextOverflow FailureReason = "context_overflow"
-	FailRefused         FailureReason = "refused"
-	FailResumeRejected  FailureReason = "resume_rejected"
-	FailWorkspaceError  FailureReason = "workspace_error"
-	FailPolicyDenied    FailureReason = "policy_denied"
+	FailRuntimeOffline   FailureReason = "runtime_offline"
+	FailRuntimeRecovery  FailureReason = "runtime_recovery"
+	FailDispatchTimeout  FailureReason = "dispatch_timeout"
+	FailProviderNetwork  FailureReason = "provider_network"
+	FailAgentError       FailureReason = "agent_error"
+	FailAgentTimeout     FailureReason = "agent_timeout"
+	FailContextOverflow  FailureReason = "context_overflow"
+	FailRefused          FailureReason = "refused"
+	FailResumeRejected   FailureReason = "resume_rejected"
+	FailWorkspaceError   FailureReason = "workspace_error"
+	FailAssetUnavailable FailureReason = "asset_unavailable"
+	FailPolicyDenied     FailureReason = "policy_denied"
 )
 
 // ErrorCode is the extended "code" member of a problem document (README §3).

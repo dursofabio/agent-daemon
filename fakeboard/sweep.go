@@ -12,7 +12,8 @@ import (
 // (README §5, failure_reason table).
 func retryable(reason arp.FailureReason) bool {
 	switch reason {
-	case arp.FailRuntimeOffline, arp.FailRuntimeRecovery, arp.FailDispatchTimeout, arp.FailProviderNetwork:
+	case arp.FailRuntimeOffline, arp.FailRuntimeRecovery, arp.FailDispatchTimeout, arp.FailProviderNetwork,
+		arp.FailAssetUnavailable:
 		return true
 	}
 	return false
@@ -32,7 +33,7 @@ func validFailureReason(reason arp.FailureReason) bool {
 	switch reason {
 	case arp.FailRuntimeOffline, arp.FailRuntimeRecovery, arp.FailDispatchTimeout, arp.FailProviderNetwork,
 		arp.FailAgentError, arp.FailAgentTimeout, arp.FailContextOverflow, arp.FailRefused,
-		arp.FailResumeRejected, arp.FailWorkspaceError, arp.FailPolicyDenied:
+		arp.FailResumeRejected, arp.FailWorkspaceError, arp.FailPolicyDenied, arp.FailAssetUnavailable:
 		return true
 	}
 	return false

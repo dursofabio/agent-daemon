@@ -668,7 +668,8 @@ components:
     FailureReason:
       type: string
       enum: [runtime_offline, runtime_recovery, dispatch_timeout, provider_network, agent_error,
-             agent_timeout, context_overflow, refused, resume_rejected, workspace_error, policy_denied]
+             agent_timeout, context_overflow, refused, resume_rejected, workspace_error, policy_denied,
+             asset_unavailable]
 
     Problem:
       type: object

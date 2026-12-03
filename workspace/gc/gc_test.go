@@ -111,7 +111,7 @@ func newEnv(t *testing.T) *env {
 // used creates a run folder for id, runs it once (owner d1) and leaves content.
 func (e *env) used(t *testing.T, id, daemon string) layout.Entry {
 	t.Helper()
-	en, err := e.l.Resolve(e.scope, layout.Subject{Type: "story", ID: id, Key: "K"})
+	en, err := e.l.Resolve(e.scope, layout.Subject{Type: "story", ID: id, Key: "K"}, "agent-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestCollectorCleansFinishedAfter24h(t *testing.T) {
 	if len(e.r.removed) != 1 || e.r.removed[0] != en.Dir.Workdir() {
 		t.Fatalf("worktree remover calls %v", e.r.removed)
 	}
-	if _, ok, _ := e.l.Lookup(e.scope, en.Subject); ok {
+	if _, ok, _ := e.l.Lookup(e.scope, en.Subject, en.AgentID); ok {
 		t.Fatal("mapping kept")
 	}
 }
@@ -224,7 +224,7 @@ func TestCollectorRefusesProtectedPaths(t *testing.T) {
 
 func TestCollectorRemovesEmptyUnownedFolder(t *testing.T) {
 	e := newEnv(t)
-	en, _ := e.l.Resolve(e.scope, layout.Subject{Type: "story", ID: "aaaa-00000006"})
+	en, _ := e.l.Resolve(e.scope, layout.Subject{Type: "story", ID: "aaaa-00000006"}, "agent-1")
 	// A folder just resolved, whose run has not acquired it yet, survives.
 	if res, _ := e.c.RunOnce(context.Background()); res[0].Removed || !exists(en.Dir.Path) {
 		t.Fatalf("fresh folder removed: %+v", res)

@@ -15,6 +15,8 @@ const (
 	scopeID = "01936f4e-8a1b-7c3d-9e2f-0a1b2c3d4e5f"
 	subID   = "01936f4e-8a1b-7aaa-bbbb-cccc11223344"
 	subID2  = "01936f4e-8a1b-7aaa-bbbb-cccc55667788" // same timestamp head
+	agentID = "01936f4e-8a1b-7ccc-dddd-eeee99aabbcc"
+	agent2  = "01936f4e-8a1b-7ccc-dddd-eeeeddeeff00"
 )
 
 func newLayout(t *testing.T) *Layout {
@@ -29,15 +31,15 @@ func newLayout(t *testing.T) *Layout {
 func TestResolveUsesUUIDTail(t *testing.T) {
 	l := newLayout(t)
 	sc := Scope{Name: "Acme Web", ID: scopeID}
-	a, err := l.Resolve(sc, Subject{Type: "story", ID: subID, Key: "ACME-42"})
+	a, err := l.Resolve(sc, Subject{Type: "story", ID: subID, Key: "ACME-42"}, agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := l.Resolve(sc, Subject{Type: "story", ID: subID2, Key: "ACME-43"})
+	b, err := l.Resolve(sc, Subject{Type: "story", ID: subID2, Key: "ACME-43"}, agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Rel != "Acme-Web-2c3d4e5f/ACME-42-11223344" || b.Rel != "Acme-Web-2c3d4e5f/ACME-43-55667788" {
+	if a.Rel != "Acme-Web-2c3d4e5f/ACME-42-11223344-99aabbcc" || b.Rel != "Acme-Web-2c3d4e5f/ACME-43-55667788-99aabbcc" {
 		t.Fatalf("rels %q %q", a.Rel, b.Rel)
 	}
 	for _, p := range []string{a.Dir.Workdir(), a.Dir.Logs(), a.Dir.StateDir()} {
@@ -56,12 +58,12 @@ func TestResolveUsesUUIDTail(t *testing.T) {
 func TestPathIsFrozenAcrossRenames(t *testing.T) {
 	l := newLayout(t)
 	sc := Scope{Name: "acme", ID: scopeID}
-	first, err := l.Resolve(sc, Subject{Type: "story", ID: subID, Key: "ACME-42"})
+	first, err := l.Resolve(sc, Subject{Type: "story", ID: subID, Key: "ACME-42"}, agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The issue moves to another project key and the workspace is renamed.
-	again, err := l.Resolve(Scope{Name: "renamed", ID: scopeID}, Subject{Type: "story", ID: subID, Key: "NEW-7"})
+	again, err := l.Resolve(Scope{Name: "renamed", ID: scopeID}, Subject{Type: "story", ID: subID, Key: "NEW-7"}, agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,9 +75,44 @@ func TestPathIsFrozenAcrossRenames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, ok, err := l2.Lookup(sc, Subject{Type: "story", ID: subID})
+	e, ok, err := l2.Lookup(sc, Subject{Type: "story", ID: subID}, agentID)
 	if err != nil || !ok || e.Dir.Path != first.Dir.Path {
 		t.Fatalf("lookup %v %v %+v", ok, err, e)
+	}
+}
+
+// Two agents on the same subject never share a folder, and each keeps its
+// frozen path across a rename of the subject.
+func TestOneFolderPerAgent(t *testing.T) {
+	l := newLayout(t)
+	sc := Scope{Name: "acme", ID: scopeID}
+	sub := Subject{Type: "story", ID: subID, Key: "ACME-42"}
+	a, err := l.Resolve(sc, sub, agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := l.Resolve(sc, sub, agent2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Dir.Path == b.Dir.Path || a.Rel != "acme-2c3d4e5f/ACME-42-11223344-99aabbcc" || b.Rel != "acme-2c3d4e5f/ACME-42-11223344-ddeeff00" {
+		t.Fatalf("rels %q %q", a.Rel, b.Rel)
+	}
+	if a.AgentID != agentID || b.AgentID != agent2 {
+		t.Fatalf("agents %q %q", a.AgentID, b.AgentID)
+	}
+	renamed := Subject{Type: "story", ID: subID, Key: "NEW-7"}
+	for _, want := range []Entry{a, b} {
+		got, err := l.Resolve(sc, renamed, want.AgentID)
+		if err != nil || got.Dir.Path != want.Dir.Path {
+			t.Fatalf("agent %s: path moved %s → %s (%v)", want.AgentID, want.Dir.Path, got.Dir.Path, err)
+		}
+	}
+	if _, err := l.Resolve(sc, sub, ""); err == nil {
+		t.Fatal("empty agent id accepted")
+	}
+	if ents, _ := l.Entries(); len(ents) != 2 {
+		t.Fatalf("entries: %d", len(ents))
 	}
 }
 
@@ -87,7 +124,7 @@ func TestResolveConcurrentSameSubject(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			e, err := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID, Key: "K-1"})
+			e, err := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID, Key: "K-1"}, agentID)
 			if err != nil {
 				t.Error(err)
 			}
@@ -105,8 +142,8 @@ func TestResolveConcurrentSameSubject(t *testing.T) {
 func TestTailCollisionGetsSuffix(t *testing.T) {
 	l := newLayout(t)
 	sc := Scope{Name: "w", ID: scopeID}
-	a, _ := l.Resolve(sc, Subject{Type: "story", ID: "aaaa-11223344", Key: "K-1"})
-	b, err := l.Resolve(sc, Subject{Type: "story", ID: "bbbb-11223344", Key: "K-1"})
+	a, _ := l.Resolve(sc, Subject{Type: "story", ID: "aaaa-11223344", Key: "K-1"}, agentID)
+	b, err := l.Resolve(sc, Subject{Type: "story", ID: "bbbb-11223344", Key: "K-1"}, agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +191,7 @@ func TestRootIsCanonical(t *testing.T) {
 	if l.Root() != canon {
 		t.Fatalf("root %q, want %q", l.Root(), canon)
 	}
-	e, err := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID})
+	e, err := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID}, agentID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +207,7 @@ func TestRootIsCanonical(t *testing.T) {
 
 func TestOwnerLiveness(t *testing.T) {
 	l := newLayout(t)
-	e, _ := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID})
+	e, _ := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID}, agentID)
 	if v, err := Probe(e.Dir); err != nil || v != NoLock {
 		t.Fatalf("fresh folder: %v %v", v, err)
 	}
@@ -221,7 +258,7 @@ func TestOwnerLiveness(t *testing.T) {
 
 func TestLockIsNotInheritedByChildren(t *testing.T) {
 	l := newLayout(t)
-	e, _ := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID})
+	e, _ := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID}, agentID)
 	lk, err := TryLock(e.Dir)
 	if err != nil {
 		t.Fatal(err)
@@ -235,7 +272,7 @@ func TestLockIsNotInheritedByChildren(t *testing.T) {
 
 func TestHasContent(t *testing.T) {
 	l := newLayout(t)
-	e, _ := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID})
+	e, _ := l.Resolve(Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID}, agentID)
 	lease, _ := l.Acquire(e.Dir, Owner{DaemonID: "d"})
 	_ = lease.Release()
 	_ = os.WriteFile(filepath.Join(e.Dir.StateDir(), "x"), []byte("x"), 0o600)
@@ -251,7 +288,7 @@ func TestHasContent(t *testing.T) {
 func TestDiscardNeedsLockAndForgets(t *testing.T) {
 	l := newLayout(t)
 	sc, sub := Scope{Name: "w", ID: scopeID}, Subject{Type: "story", ID: subID, Key: "K-1"}
-	e, _ := l.Resolve(sc, sub)
+	e, _ := l.Resolve(sc, sub, agentID)
 	outside := t.TempDir()
 	_ = os.WriteFile(filepath.Join(outside, "keep"), []byte("user"), 0o600)
 	_ = os.Symlink(outside, filepath.Join(e.Dir.Workdir(), "link"))
@@ -273,7 +310,7 @@ func TestDiscardNeedsLockAndForgets(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
 		t.Fatal("followed a symlink out of the run folder")
 	}
-	if _, ok, _ := l.Lookup(sc, sub); ok {
+	if _, ok, _ := l.Lookup(sc, sub, agentID); ok {
 		t.Fatal("mapping not forgotten")
 	}
 	if des, _ := os.ReadDir(filepath.Join(l.Root(), trashName)); len(des) != 0 {

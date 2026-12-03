@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrWorkspace is matched (errors.Is) by every error this package returns,
@@ -28,6 +29,10 @@ var (
 	// ErrSnapshotLimit: the developer's untracked files exceed the snapshot
 	// limits or include a symlink. The concrete error is a *LimitError.
 	ErrSnapshotLimit error = &kind{"snapshot limit exceeded"}
+	// ErrSnapshotSecret: untracked, non-ignored files of the developer match
+	// the secret denylist (Config.SecretPatterns). The concrete error is a
+	// *SecretError.
+	ErrSnapshotSecret error = &kind{"snapshot would capture secrets"}
 	// ErrBadBranch: branch name rejected by git check-ref-format.
 	ErrBadBranch error = &kind{"invalid branch name"}
 	// ErrBranchExists: branch.continue is false and the branch already exists
@@ -96,3 +101,24 @@ func (e *LimitError) Error() string {
 }
 
 func (e *LimitError) Unwrap() error { return ErrSnapshotLimit }
+
+// SecretError lists the developer's untracked files that look like secrets
+// and stopped the snapshot. Nothing was copied.
+type SecretError struct {
+	Paths []string // repository-relative, slash-separated
+}
+
+// maxListed bounds the paths spelled out in an error message.
+const maxListed = 10
+
+func (e *SecretError) Error() string {
+	list := e.Paths
+	more := ""
+	if len(list) > maxListed {
+		list, more = list[:maxListed], fmt.Sprintf(" and %d more", len(e.Paths)-maxListed)
+	}
+	return fmt.Sprintf("untracked files look like secrets and are not copied into the agent's worktree: %s%s; "+
+		"add them to .gitignore or remove them", strings.Join(list, ", "), more)
+}
+
+func (e *SecretError) Unwrap() error { return ErrSnapshotSecret }
