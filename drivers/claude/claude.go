@@ -444,8 +444,9 @@ func (s *session) loop() {
 			stop()
 		}
 	}
-	// Stdout is closed: the leader is gone. Clean up anything it left behind
-	// (background shells, MCP servers) so no process outlives the session.
+	// Stdout is closed. Make sure the whole group is gone and the leader is
+	// reaped: after a natural exit process already cleans up what the CLI
+	// left behind (background shells, MCP servers); otherwise this stops it.
 	s.proc.Stop(s.d.stopGrace())
 	s.result = s.finish()
 }

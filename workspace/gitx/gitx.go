@@ -217,7 +217,7 @@ func (g *Git) Exec(ctx context.Context, c Cmd) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gitx: start %s: %w", g.bin, err)
 	}
-	defer p.Stop(stopGrace) // reaps leftover descendants after a natural exit
+	defer p.Stop(stopGrace) // no-op after a natural exit: process already cleaned the group
 	if c.Stdin != nil {
 		_ = p.Write(c.Stdin)
 	}

@@ -395,6 +395,7 @@ Questa sezione descrive cosa deve garantire **qualsiasi** server che implementa 
 44. L'agente può riscrivere il branch sotto la baseline (reset, rebase): prima di consegnare il lavoro si verifica che la baseline sia ancora un antenato.
 45. Una worktree cancellata a mano resta registrata in git: si rimuove solo quella registrazione, se è nostra, mai con un `prune` globale.
 46. Un outbox che crasha fra fsync e rename lascia l'unica copia nel file temporaneo: all'avvio si adotta, non si cancella.
+47. Mai segnalare un gruppo di processi dopo aver raccolto il leader: il numero del gruppo può essere riassegnato a un processo estraneo. Si rileva l'uscita senza raccogliere (`waitid` con `WNOWAIT`), si chiudono i processi rimasti e solo dopo si raccoglie il leader.
 
 ---
 

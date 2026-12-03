@@ -61,6 +61,7 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
   - il device token non cambia più al rinnovo;
   - le connessioni HTTP morte vengono chiuse dopo due heartbeat falliti;
   - la redazione copre altri formati di token.
+- `drivers/process`: dopo l'uscita del processo principale non si manda più alcun segnale al suo gruppo, che poteva essere stato riassegnato a un processo estraneo. I processi rimasti vengono chiusi all'uscita del leader, prima di raccoglierlo.
 - Workspace: un branch riscritto sotto la baseline non viene più consegnato come lavoro; una worktree cancellata a mano non blocca più il branch che prosegue.
 
 ### Modificato

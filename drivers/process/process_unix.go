@@ -4,6 +4,12 @@
 // processes. It guarantees:
 //   - the child runs in its own process group, and Stop terminates the whole
 //     group (TERM, wait until the group is gone, then KILL);
+//   - when the leader exits on its own, leftover group members get
+//     DrainAfterExit to finish, then TERM, LeftoverGrace, KILL: no process
+//     of the group outlives Exited;
+//   - the group id is only ever signalled while the leader (alive or zombie)
+//     still reserves it: the leader is reaped last, and after that nothing
+//     is sent to the group, so a reused id can never hit an unrelated process;
 //   - stdin is written from a dedicated goroutine (CLIs write before they
 //     read: a synchronous write can deadlock against a full stdout pipe);
 //   - stdout is read line by line with a high cap; an over-long line is
@@ -18,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -37,7 +44,8 @@ type Spec struct {
 	Env             []string
 	MaxLineBytes    int           // default 32 MiB
 	StderrTailBytes int           // default 16 KiB
-	DrainAfterExit  time.Duration // how long to wait for stdout EOF after exit, default 2s
+	DrainAfterExit  time.Duration // after the leader exits: how long leftovers may run, and how long to wait for stdout EOF; default 2s
+	LeftoverGrace   time.Duration // after the leader exits: TERM-to-KILL grace for leftover group members, default 2s
 }
 
 // Line is one stdout line without the trailing newline.
@@ -67,6 +75,24 @@ type Proc struct {
 	waitErr   error
 	stopOnce  sync.Once
 	drainWait time.Duration
+	leftGrace time.Duration
+
+	// sigMu orders every signal to the group against the reap of the leader.
+	// While reaped is false the leader exists (alive or zombie), so pgid
+	// still names our group and cannot be reused.
+	sigMu        sync.Mutex
+	leaderExited bool
+	reaped       bool
+}
+
+// killHook replaces syscall.Kill in tests, to observe the signals sent.
+var killHook atomic.Pointer[func(int, syscall.Signal) error]
+
+func killFn(pid int, sig syscall.Signal) error {
+	if h := killHook.Load(); h != nil {
+		return (*h)(pid, sig)
+	}
+	return syscall.Kill(pid, sig)
 }
 
 // Start launches the child.
@@ -79,6 +105,9 @@ func Start(spec Spec) (*Proc, error) {
 	}
 	if spec.DrainAfterExit <= 0 {
 		spec.DrainAfterExit = 2 * time.Second
+	}
+	if spec.LeftoverGrace <= 0 {
+		spec.LeftoverGrace = 2 * time.Second
 	}
 
 	cmd := exec.Command(spec.Path, spec.Args...)
@@ -129,6 +158,7 @@ func Start(spec Spec) (*Proc, error) {
 		errDone:   make(chan struct{}),
 		exited:    make(chan struct{}),
 		drainWait: spec.DrainAfterExit,
+		leftGrace: spec.LeftoverGrace,
 	}
 	go p.writeLoop()
 	go p.readLoop(spec.MaxLineBytes)
@@ -143,7 +173,8 @@ func (p *Proc) Pid() int { return p.pgid }
 // Lines delivers stdout lines; closed at EOF.
 func (p *Proc) Lines() <-chan Line { return p.lines }
 
-// Exited is closed when the leader has exited.
+// Exited is closed when the leader has exited, the rest of its group is gone
+// (or was given up on after SIGKILL) and the leader has been reaped.
 func (p *Proc) Exited() <-chan struct{} { return p.exited }
 
 // ExitCode is valid after Exited is closed (-1 if killed by a signal).
@@ -242,6 +273,20 @@ func (p *Proc) stderrLoop() {
 }
 
 func (p *Proc) waitLoop() {
+	pid := p.cmd.Process.Pid
+	if err := waitExitedNoReap(pid); err == nil {
+		p.sigMu.Lock()
+		p.leaderExited = true
+		p.sigMu.Unlock()
+		// The zombie leader still reserves pgid: deal with the rest of the
+		// group now, while signalling it cannot reach anybody else.
+		p.cleanupLeftovers()
+	}
+	// From here on pgid may be reused at any moment: never signal it again.
+	p.sigMu.Lock()
+	p.reaped = true
+	p.sigMu.Unlock()
+
 	err := p.cmd.Wait()
 	p.waitErr = err
 	p.exitCode = 0
@@ -249,8 +294,8 @@ func (p *Proc) waitLoop() {
 		p.exitCode = p.cmd.ProcessState.ExitCode()
 	}
 	close(p.exited)
-	// A grandchild may still hold the pipes: give the reader a grace period,
-	// then force EOF.
+	// A process that left the group (setsid) may still hold the pipes: give
+	// the reader a grace period, then force EOF.
 	select {
 	case <-p.readDone:
 	case <-time.After(p.drainWait):
@@ -263,42 +308,90 @@ func (p *Proc) waitLoop() {
 	}
 }
 
-// GroupAlive reports whether any process of the group still exists.
-func (p *Proc) GroupAlive() bool {
-	err := syscall.Kill(-p.pgid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+// cleanupLeftovers runs after the leader has exited and before it is reaped.
+// Leftover members get drainWait to finish on their own (e.g. a background
+// writer flushing its output), then TERM, leftGrace, KILL.
+func (p *Proc) cleanupLeftovers() {
+	alive, err := othersAlive(p.pgid)
+	if err != nil {
+		// Members cannot be listed: kill whatever is left, without waiting.
+		_ = p.signalGroup(syscall.SIGKILL)
+		return
+	}
+	if !alive || p.waitLeftovers(p.drainWait) {
+		return
+	}
+	_ = p.signalGroup(syscall.SIGTERM)
+	if p.waitLeftovers(p.leftGrace) {
+		return
+	}
+	_ = p.signalGroup(syscall.SIGKILL)
+	p.waitLeftovers(5 * time.Second)
 }
 
-// Stop terminates the whole process group: SIGTERM, wait up to grace for the
-// group (not just the leader) to disappear, then SIGKILL. Safe to call more
-// than once and after a natural exit (it then cleans up leftover descendants).
-func (p *Proc) Stop(grace time.Duration) {
-	p.stopOnce.Do(func() {
-		p.CloseStdin()
-		if !p.GroupAlive() {
-			return
-		}
-		_ = syscall.Kill(-p.pgid, syscall.SIGTERM)
-		if waitGroupGone(p, grace) {
-			return
-		}
-		_ = syscall.Kill(-p.pgid, syscall.SIGKILL)
-		waitGroupGone(p, 5*time.Second)
-	})
-	<-p.exited
-}
-
-func waitGroupGone(p *Proc, d time.Duration) bool {
+// waitLeftovers polls until no group member other than the zombie leader is
+// alive, for at most d.
+func (p *Proc) waitLeftovers(d time.Duration) bool {
 	deadline := time.Now().Add(d)
+	step := time.Millisecond
 	for {
-		if !p.GroupAlive() {
+		if alive, err := othersAlive(p.pgid); err != nil || !alive {
 			return true
 		}
 		if time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(step)
+		if step < 25*time.Millisecond {
+			step *= 2
+		}
 	}
+}
+
+// signalGroup sends sig to the group unless the leader has been reaped.
+func (p *Proc) signalGroup(sig syscall.Signal) error {
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	if p.reaped {
+		return syscall.ESRCH
+	}
+	return killFn(-p.pgid, sig)
+}
+
+// GroupAlive reports whether any process of the group may still exist. It is
+// false once Exited is closed: the group id is then no longer ours to probe.
+func (p *Proc) GroupAlive() bool {
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	if p.reaped {
+		return false
+	}
+	if !p.leaderExited {
+		return true // the leader itself is alive (or exiting right now)
+	}
+	alive, err := othersAlive(p.pgid)
+	return alive || err != nil
+}
+
+// Stop terminates the whole process group: SIGTERM, wait up to grace for the
+// group (not just the leader) to disappear, then SIGKILL, and returns once the
+// leader has been reaped. Safe to call more than once and after a natural
+// exit: once the leader is reaped it sends nothing (leftovers were handled
+// before the reap); while leftovers are still being handled it hastens them.
+func (p *Proc) Stop(grace time.Duration) {
+	p.stopOnce.Do(func() {
+		p.CloseStdin()
+		if errors.Is(p.signalGroup(syscall.SIGTERM), syscall.ESRCH) {
+			return // already reaped: nothing of ours left to signal
+		}
+		select {
+		case <-p.exited:
+			return
+		case <-time.After(grace):
+		}
+		_ = p.signalGroup(syscall.SIGKILL)
+	})
+	<-p.exited
 }
 
 // tail keeps the last max bytes written.
