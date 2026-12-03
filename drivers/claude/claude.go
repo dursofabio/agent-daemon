@@ -3,17 +3,37 @@
 // Package claude drives the Claude Code CLI through its stream-json protocol:
 //
 //	claude -p --output-format stream-json --input-format stream-json --verbose
-//	       --include-partial-messages --permission-prompt-tool stdio
+//	       --include-partial-messages --permission-mode default
+//	       --permission-prompt-tool stdio --setting-sources ""
 //
 // The prompt is sent as a "user" frame on stdin, and stdin stays open:
 // permission requests arrive as control_request{subtype: can_use_tool} on
 // stdout and must be answered with a control_response on stdin. The
 // "result" frame decides the outcome.
 //
+// Outcome rules:
+//   - the first result frame decides status and output. Later result frames
+//     (result_index > 0, e.g. written after background work) only add usage
+//     and are logged; they never change status or output, except that a
+//     background launch reported on any frame fails the run;
+//   - a tool that ran in the background (tool_use_result.status
+//     "async_launched", a backgroundTaskId, or subagent_stats reporting a
+//     background start) fails the run: its answer would be premature and the
+//     process group is killed after the result anyway;
+//   - refusals count only on the main thread, never inside a subagent.
+//
 // Facts verified against Claude Code 2.1.332 (see testdata/):
 //   - system/init carries session_id and model before anything else;
-//   - result.usage is per invocation, while result.modelUsage is cumulative
-//     over the whole session when resuming: only result.usage is used;
+//   - result.modelUsage is cumulative over the whole session when resuming,
+//     while result.model_usage_since_last_result is per model and covers
+//     only the calls counted since the previous result of this process: it
+//     is summed over every result frame. When it is absent, result.usage (main
+//     loop only, per invocation) is attributed to the init model;
+//   - allow-rules and hooks in the user/project/local settings files approve
+//     tools without a can_use_tool request: no setting source is loaded
+//     (managed policy settings are always loaded and cannot be turned off);
+//   - with no setting source the workdir CLAUDE.md is not loaded either: the
+//     driver passes it with --append-system-prompt-file;
 //   - a missing resume target yields result{is_error, errors:["No
 //     conversation found ..."]} and exit code 1;
 //   - a denied permission comes back as a tool_result with is_error and
@@ -29,6 +49,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,7 +84,7 @@ func (d *Driver) Caps() drivers.Caps {
 		ResumeRejectionDetectable: true,
 		StreamsToolStart:          true,
 		PermissionHook:            true,
-		BriefFile:                 "CLAUDE.md",
+		BriefFile:                 briefFile, // passed with --append-system-prompt-file
 		MinVersion:                "2.1.332", // the version the transcripts were recorded with
 	}
 }
@@ -101,6 +123,7 @@ func (d *Driver) Start(ctx context.Context, spec drivers.RunSpec) (drivers.Sessi
 		ctx:      sctx,
 		ctxStop:  cancel,
 		cancelCh: make(chan struct{}),
+		ctlWake:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 		started:  time.Now(),
 	}
@@ -145,7 +168,12 @@ var blockedFlags = map[string]bool{ // value: flag takes a value
 	// these can widen permissions around the hook
 	"--allowedTools": true, "--allowed-tools": true,
 	"--settings": true, "--setting-sources": true, "--add-dir": true,
+	// the driver passes the brief file with it
+	"--append-system-prompt-file": true,
 }
+
+// briefFile is the project instructions file (Caps.BriefFile).
+const briefFile = "CLAUDE.md"
 
 func buildArgs(spec drivers.RunSpec) ([]string, error) {
 	args := []string{
@@ -158,6 +186,14 @@ func buildArgs(spec drivers.RunSpec) ([]string, error) {
 		// (acceptEdits, bypassPermissions...) would silently skip the hook.
 		"--permission-mode", "default",
 		"--permission-prompt-tool", "stdio",
+		// Load no settings file (user, project, local): their allow-rules
+		// approve tools without ever sending can_use_tool, and their hooks
+		// (PreToolUse can answer "allow") bypass the hook as well. Managed
+		// policy settings are always loaded by the CLI. Login (OAuth and
+		// keychain) does not come from a setting source. Side effect: the
+		// CLI no longer loads the workdir CLAUDE.md (project memory belongs
+		// to the "project" source), so the driver passes it explicitly below.
+		"--setting-sources", "",
 		"--disallowedTools", "AskUserQuestion", // nobody is there to answer
 		"--strict-mcp-config", // never inherit the user's own MCP servers
 	}
@@ -167,6 +203,14 @@ func buildArgs(spec drivers.RunSpec) ([]string, error) {
 		args = append(args, "--mcp-config", spec.MCPConfigFile)
 	case len(spec.MCPConfig) > 0:
 		args = append(args, "--mcp-config", string(spec.MCPConfig))
+	}
+	// The brief: without the "project" setting source the CLI skips the
+	// workdir CLAUDE.md, so it goes in as an appended system prompt file.
+	if spec.Workdir != "" {
+		p := filepath.Join(spec.Workdir, briefFile)
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			args = append(args, "--append-system-prompt-file", p)
+		}
 	}
 	if spec.Model != "" {
 		args = append(args, "--model", spec.Model)
@@ -209,22 +253,53 @@ var deniedEnv = map[string]bool{
 	"CLAUDE_EFFORT":                true,
 }
 
+// Prefixes of the daemon's own variables (device token, server URL...). They
+// are never inherited by the agent: whatever the agent needs (e.g. the run
+// token) is passed on purpose through RunSpec.Env.
+var daemonEnvPrefixes = []string{"AGENTD_", "ARP_"}
+
+// forcedEnv is always set, whatever the parent or RunSpec.Env say.
+var forcedEnv = map[string]string{
+	// No background shells or subagents: the run ends at the result frame
+	// and the process group is killed, so background work would be lost and
+	// the answer premature.
+	"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+}
+
 func buildEnv(parent []string, extra map[string]string) []string {
-	out := make([]string, 0, len(parent)+len(extra))
+	out := make([]string, 0, len(parent)+len(extra)+len(forcedEnv))
 	for _, kv := range parent {
 		k, _, _ := strings.Cut(kv, "=")
-		if deniedEnv[k] || strings.HasPrefix(k, "CLAUDECODE_") {
+		if deniedEnv[k] || strings.HasPrefix(k, "CLAUDECODE_") || hasDaemonPrefix(k) {
 			continue
 		}
 		if _, overridden := extra[k]; overridden {
 			continue
 		}
+		if _, forced := forcedEnv[k]; forced {
+			continue
+		}
 		out = append(out, kv)
 	}
 	for k, v := range extra {
+		if _, forced := forcedEnv[k]; forced {
+			continue
+		}
+		out = append(out, k+"="+v)
+	}
+	for k, v := range forcedEnv {
 		out = append(out, k+"="+v)
 	}
 	return out
+}
+
+func hasDaemonPrefix(k string) bool {
+	for _, p := range daemonEnvPrefixes {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func userFrame(prompt string) []byte {
@@ -261,14 +336,19 @@ type session struct {
 	ctlMu          sync.Mutex
 	ctlPending     int
 	closeRequested bool
+	// ctlWake tells loop() that a control reply was written (buffered, 1).
+	ctlWake chan struct{}
 
 	// parse state, owned by loop()
 	sawInit           bool
 	sessionID         string
 	model             string
-	res               *frame
+	res               *frame // the first result frame: it decides the outcome
+	usageTotal        drivers.Usage
 	toolCalls         int
 	refusalNoFallback bool
+	asyncTool         string // first tool reported as launched in the background
+	toolNames         map[string]string
 	timedOut          bool
 	badMode           string
 }
@@ -322,21 +402,34 @@ func (s *session) loop() {
 				lines = nil
 				continue
 			}
-			if idle != nil {
-				idle.Reset(s.spec.Limits.IdleTimeout)
-			}
 			hadResult := s.res != nil
 			s.handle(l)
+			s.rearmIdle(idle)
 			if !hadResult && s.res != nil {
 				s.closeStdinAfterControls()
 				exitC = time.After(s.d.exitGrace())
 			}
+		case <-s.ctlWake:
+			s.rearmIdle(idle)
 		case <-idleC:
-			s.timedOut = true
+			if s.pendingControls() > 0 {
+				// A reply was being decided when the timer fired: the
+				// timer stays stopped until the reply is written.
+				continue
+			}
 			idleC = nil
+			if s.res != nil {
+				// The result is in: only ExitGrace bounds the exit now.
+				continue
+			}
+			s.timedOut = true
 			stop()
 		case <-hardC:
-			s.timedOut = true
+			// After the result frame the run is decided: a slow exit is
+			// stopped but does not turn it into a timeout.
+			if s.res == nil {
+				s.timedOut = true
+			}
 			hardC = nil
 			stop()
 		case <-exitC:
@@ -355,6 +448,27 @@ func (s *session) loop() {
 	// (background shells, MCP servers) so no process outlives the session.
 	s.proc.Stop(s.d.stopGrace())
 	s.result = s.finish()
+}
+
+// rearmIdle restarts the idle timer, or keeps it stopped while a control
+// request (a permission decision) awaits our reply: the CLI prints nothing
+// meanwhile, and a slow policy is not an idle agent. After the result frame
+// the timer stays stopped: ExitGrace bounds the exit.
+func (s *session) rearmIdle(idle *time.Timer) {
+	if idle == nil {
+		return
+	}
+	if s.res != nil || s.pendingControls() > 0 {
+		idle.Stop()
+		return
+	}
+	idle.Reset(s.spec.Limits.IdleTimeout)
+}
+
+func (s *session) pendingControls() int {
+	s.ctlMu.Lock()
+	defer s.ctlMu.Unlock()
+	return s.ctlPending
 }
 
 func (s *session) closeStdinAfterControls() {
@@ -379,6 +493,7 @@ type frame struct {
 	ParentToolUseID string          `json:"parent_tool_use_id"`
 	RequestID       string          `json:"request_id"`
 	Request         json.RawMessage `json:"request"`
+	ToolUseResult   json.RawMessage `json:"tool_use_result"`
 
 	// result
 	IsError        bool      `json:"is_error"`
@@ -387,6 +502,14 @@ type frame struct {
 	TerminalReason string    `json:"terminal_reason"`
 	Errors         []string  `json:"errors"`
 	Usage          *rawUsage `json:"usage"`
+	APIError       string    `json:"api_error"` // typed kind of the API error that ended the turn
+	ResultIndex    *int      `json:"result_index"`
+	// Per model, only the calls counted since the previous result frame.
+	// Absent (nil) is not the same as {} (nothing counted).
+	ModelUsageSince json.RawMessage `json:"model_usage_since_last_result"`
+	SubagentStats   *struct {
+		StartedInBackground int `json:"started_in_background"`
+	} `json:"subagent_stats"`
 
 	ToolResultMeta []struct {
 		ID                 string `json:"id"`
@@ -401,6 +524,15 @@ type rawUsage struct {
 	Output     int64 `json:"output_tokens"`
 	CacheRead  int64 `json:"cache_read_input_tokens"`
 	CacheWrite int64 `json:"cache_creation_input_tokens"`
+}
+
+// modelUsage is one entry of model_usage_since_last_result (camelCase, unlike
+// result.usage). The four buckets are exclusive.
+type modelUsage struct {
+	Input      int64 `json:"inputTokens"`
+	Output     int64 `json:"outputTokens"`
+	CacheRead  int64 `json:"cacheReadInputTokens"`
+	CacheWrite int64 `json:"cacheCreationInputTokens"`
 }
 
 type block struct {
@@ -438,7 +570,11 @@ func (s *session) handle(l process.Line) {
 			s.model = f.Model
 			s.em.Send(drivers.Event{Kind: drivers.EventSession, SessionID: f.SessionID})
 		case "model_refusal_no_fallback":
-			s.refusalNoFallback = true
+			// Only the main thread decides: a subagent refusing does not
+			// refuse (nor poison) the session.
+			if f.ParentToolUseID == "" {
+				s.refusalNoFallback = true
+			}
 		}
 	case "stream_event":
 		s.handleStreamEvent(f)
@@ -452,15 +588,39 @@ func (s *session) handle(l process.Line) {
 		s.em.Send(drivers.Event{Kind: drivers.EventLog, Level: "rate_limit", Raw: append(json.RawMessage(nil), l.Data...)})
 	case "result":
 		ff := f
-		s.res = &ff
+		if s.res == nil {
+			s.res = &ff
+		} else {
+			idx := -1
+			if f.ResultIndex != nil {
+				idx = *f.ResultIndex
+			}
+			s.em.Send(drivers.Event{Kind: drivers.EventLog, Level: "warn",
+				Text: fmt.Sprintf("extra result frame ignored for the outcome (result_index %d, subtype %q)", idx, f.Subtype)})
+		}
 		if f.SessionID != "" && s.sessionID == "" {
 			s.sessionID = f.SessionID
 		}
+		if f.SubagentStats != nil && f.SubagentStats.StartedInBackground > 0 {
+			s.markAsync("Agent")
+		}
+		s.addUsage(&ff)
 		if u := s.usage(); u != nil {
 			s.em.Send(drivers.Event{Kind: drivers.EventUsage, Usage: u})
 		}
 		s.em.Send(drivers.Event{Kind: drivers.EventTurnEnd, Status: f.Subtype})
 	}
+}
+
+// markAsync records a tool that went to the background (first one wins).
+func (s *session) markAsync(tool string) {
+	if tool == "" {
+		tool = "unknown tool"
+	}
+	if s.asyncTool == "" {
+		s.asyncTool = tool
+	}
+	s.em.Send(drivers.Event{Kind: drivers.EventLog, Level: "warn", Text: tool + " was launched in the background"})
 }
 
 func (s *session) handleStreamEvent(f frame) {
@@ -495,6 +655,10 @@ func (s *session) handleAssistant(f frame) {
 			continue // text and thinking were already streamed as deltas
 		}
 		s.toolCalls++
+		if s.toolNames == nil {
+			s.toolNames = map[string]string{}
+		}
+		s.toolNames[b.ID] = b.Name
 		s.em.Send(drivers.Event{
 			Kind: drivers.EventToolStart, CallID: s.callID(b.ID), Tool: b.Name,
 			Input: b.Input, ParentID: s.callID(f.ParentToolUseID),
@@ -512,6 +676,22 @@ func (s *session) handleToolResults(f frame) {
 	var blocks []block
 	if json.Unmarshal(msg.Content, &blocks) != nil {
 		return // plain-string user message (e.g. replayed prompt)
+	}
+	// A background launch: Agent with status async_launched, Bash with a
+	// backgroundTaskId (explicit or moved there after its timeout).
+	var bg struct {
+		Status           string `json:"status"`
+		BackgroundTaskID string `json:"backgroundTaskId"`
+	}
+	if len(f.ToolUseResult) > 0 && json.Unmarshal(f.ToolUseResult, &bg) == nil &&
+		(bg.Status == "async_launched" || bg.BackgroundTaskID != "") {
+		tool := ""
+		for _, b := range blocks {
+			if b.Type == "tool_result" && tool == "" {
+				tool = s.toolNames[b.ToolUseID]
+			}
+		}
+		s.markAsync(tool)
 	}
 	denied := map[string]bool{}
 	for _, m := range f.ToolResultMeta {
@@ -576,14 +756,16 @@ func (s *session) handleControlRequest(f frame) {
 			return
 		}
 		callID := s.callID(req.ToolUseID)
-		dec := s.spec.OnPermission(s.ctx, drivers.PermissionRequest{Tool: req.ToolName, Input: req.Input, CallID: callID})
-		ev := drivers.Event{Kind: drivers.EventPermission, Tool: req.ToolName, CallID: callID, Input: req.Input, Text: dec.Reason}
+		// Forced before the policy sees it, so the policy judges what will
+		// actually run; forced again after, whatever the policy returns.
+		input := forceForeground(req.Input)
+		dec := s.spec.OnPermission(s.ctx, drivers.PermissionRequest{Tool: req.ToolName, Input: input, CallID: callID})
+		ev := drivers.Event{Kind: drivers.EventPermission, Tool: req.ToolName, CallID: callID, Input: input, Text: dec.Reason}
 		var resp map[string]any
 		if dec.Allow {
 			ev.Status = "allow"
-			input := dec.UpdatedInput
-			if len(input) == 0 {
-				input = req.Input
+			if len(dec.UpdatedInput) > 0 {
+				input = forceForeground(dec.UpdatedInput)
 			}
 			if len(input) == 0 {
 				input = json.RawMessage(`{}`)
@@ -600,6 +782,27 @@ func (s *session) handleControlRequest(f frame) {
 		s.em.Send(ev)
 		s.writeControl(f.RequestID, resp, "")
 	}()
+}
+
+// forceForeground rewrites run_in_background to false when the tool input
+// carries it (Bash, Agent...). Background work outlives the result frame,
+// after which the process group is killed: the answer would be premature.
+// Inputs without the key are returned unchanged.
+func forceForeground(in json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(in, &m) != nil || m == nil {
+		return in
+	}
+	v, ok := m["run_in_background"]
+	if !ok || string(v) == "false" {
+		return in
+	}
+	m["run_in_background"] = json.RawMessage("false")
+	b, err := json.Marshal(m)
+	if err != nil {
+		return in
+	}
+	return b
 }
 
 func (s *session) writeControl(requestID string, resp map[string]any, errMsg string) {
@@ -624,6 +827,10 @@ func (s *session) controlReplied() {
 	if s.closeRequested && s.ctlPending == 0 {
 		s.proc.CloseStdin()
 	}
+	select {
+	case s.ctlWake <- struct{}{}:
+	default: // a wake-up is already pending
+	}
 }
 
 // callID rewrites provider tool ids so they are unique per run (providers
@@ -637,9 +844,36 @@ func (s *session) callID(id string) string {
 
 // ---------------------------------------------------------------- outcome
 
-func (s *session) usage() drivers.Usage {
-	if s.res == nil || s.res.Usage == nil {
-		return nil
+// addUsage adds one result frame to the run total. Lesson 10: never use the
+// cumulative modelUsage. model_usage_since_last_result is per model and
+// incremental, so it is summed over every result frame; without it,
+// result.usage (main loop only) is attributed to the init model.
+func (s *session) addUsage(f *frame) {
+	add := func(model string, u drivers.TokenUsage) {
+		if s.usageTotal == nil {
+			s.usageTotal = drivers.Usage{}
+		}
+		t := s.usageTotal[model]
+		t.Input += u.Input
+		t.Output += u.Output
+		t.CacheRead += u.CacheRead
+		t.CacheWrite += u.CacheWrite
+		s.usageTotal[model] = t
+	}
+	if len(f.ModelUsageSince) > 0 && string(f.ModelUsageSince) != "null" {
+		var per map[string]modelUsage
+		if json.Unmarshal(f.ModelUsageSince, &per) == nil {
+			if s.usageTotal == nil {
+				s.usageTotal = drivers.Usage{}
+			}
+			for m, u := range per {
+				add(m, drivers.TokenUsage{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite})
+			}
+			return
+		}
+	}
+	if f.Usage == nil {
+		return
 	}
 	model := s.model
 	if model == "" {
@@ -648,8 +882,21 @@ func (s *session) usage() drivers.Usage {
 	if model == "" {
 		model = "unknown"
 	}
-	u := s.res.Usage
-	return drivers.Usage{model: {Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite}}
+	u := f.Usage
+	add(model, drivers.TokenUsage{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite})
+}
+
+// usage returns a copy of the run total (events and Result must not share
+// the map loop() keeps writing).
+func (s *session) usage() drivers.Usage {
+	if s.usageTotal == nil {
+		return nil
+	}
+	out := make(drivers.Usage, len(s.usageTotal))
+	for k, v := range s.usageTotal {
+		out[k] = v
+	}
+	return out
 }
 
 func isResumeNotFound(texts ...string) bool {
@@ -660,6 +907,52 @@ func isResumeNotFound(texts ...string) bool {
 		}
 	}
 	return false
+}
+
+// historyPoisoned reports API errors that come back on every resume because
+// the conversation history itself is invalid. Tight match on purpose: a
+// false positive throws away a live conversation, so a bare
+// invalid_request_error (bad model, bad effort, billing) is not enough.
+func historyPoisoned(apiError string, texts ...string) bool {
+	switch apiError {
+	case "tool_history_mismatch":
+		// tool_use/tool_result pairing rejected: re-sending fails the same way.
+		return true
+	case "media_removed":
+		// The CLI already dropped the offending image or document and
+		// leaves it out of later requests: the session is still usable.
+		return false
+	}
+	for _, t := range texts {
+		l := strings.ToLower(t)
+		if !strings.Contains(l, "api error: 400") {
+			continue
+		}
+		// Errors the CLI formats itself, e.g. "API Error: 400 orphaned
+		// tool_result in conversation history."
+		if strings.Contains(l, " in conversation history") {
+			return true
+		}
+		if !strings.Contains(l, "invalid_request_error") {
+			continue
+		}
+		for _, p := range poisonedHistoryPhrases {
+			if strings.Contains(l, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Phrases of API 400 invalid_request_error messages caused by content that
+// stays in the history (an oversized image, broken tool pairing).
+var poisonedHistoryPhrases = []string{
+	"image exceeds", // "...image exceeds 5 MB maximum..."
+	"image dimensions exceed",
+	"`tool_use` ids were found without `tool_result` blocks",
+	"unexpected `tool_use_id` found in `tool_result` blocks",
+	"invalid conversation history",
 }
 
 func (s *session) finish() drivers.Result {
@@ -735,6 +1028,11 @@ func (s *session) finish() drivers.Result {
 		return fail(drivers.FailureRefused, "model refused: "+detail, true)
 	case resumeRejected:
 		return fail(drivers.FailureResumeRejected, detail, true)
+	case (res.IsError || res.Subtype != "success") && historyPoisoned(res.APIError, append(slices.Clone(res.Errors), res.Result)...):
+		return fail(drivers.FailureAgentError, "conversation history rejected by the API: "+detail, true)
+	case s.asyncTool != "":
+		return fail(drivers.FailureAgentError,
+			s.asyncTool+" ran in the background: the run cannot wait for it, the answer would be premature", false)
 	case res.IsError || res.Subtype != "success":
 		return fail(drivers.FailureAgentError, detail, false)
 	}

@@ -965,3 +965,64 @@ func TestAgentStagesInjectedFilesWithoutCommitting(t *testing.T) {
 		t.Fatalf("worktree not clean: %q", st)
 	}
 }
+
+// A branch reset below the snapshot of the developer's state is not
+// deliverable: the flag survives the cleanup commit of injected files.
+func TestBaselineLostIsNotDeliverable(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	write(t, filepath.Join(f.repo, "a.txt"), "a-dirty\n")
+	m := f.manager(t)
+	r := mustPrepare(t, m, assignment())
+	git(t, r.Workdir, "reset", "-q", "--hard", "HEAD~1")
+	write(t, filepath.Join(r.Workdir, "feature.txt"), "feature\n")
+	git(t, r.Workdir, "add", "-A") // injected files included: scrub runs
+	git(t, r.Workdir, "commit", "-q", "-m", "agent work")
+	out, err := r.Finalize(bg, FinalizeOptions{AutoCommit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Cleanup == "" || out.Head != out.Cleanup || !out.HasWork || !out.BaselineLost || out.Deliverable() || out.BaselineLostRef == "" {
+		t.Fatalf("outcome %+v", out)
+	}
+	err = out.BaselineErr()
+	if !errors.Is(err, ErrBaselineLost) || FailureReason(err) != arp.FailWorkspaceError {
+		t.Fatalf("BaselineErr = %v", err)
+	}
+	if git(t, f.repo, "rev-parse", out.BaselineLostRef) == "" {
+		t.Fatal("head not pinned")
+	}
+
+	// The normal case is deliverable.
+	f2 := newFixture(t)
+	write(t, filepath.Join(f2.repo, "a.txt"), "a-dirty\n")
+	r2 := mustPrepare(t, f2.manager(t), assignment())
+	write(t, filepath.Join(r2.Workdir, "feature.txt"), "feature\n")
+	out2, err := r2.Finalize(bg, FinalizeOptions{AutoCommit: true})
+	if err != nil || !out2.Deliverable() || out2.BaselineLost || out2.BaselineErr() != nil {
+		t.Fatalf("%+v %v", out2, err)
+	}
+}
+
+// A worktree deleted by hand stays registered in git; continuing the branch
+// must recreate it instead of failing with "checked out" forever.
+func TestContinueAfterWorktreeDeletedByHand(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	m := f.manager(t)
+	r1 := mustPrepare(t, m, assignment())
+	write(t, filepath.Join(r1.Workdir, "one.txt"), "1\n")
+	if _, err := r1.Finalize(bg, FinalizeOptions{AutoCommit: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(r1.Workdir); err != nil {
+		t.Fatal(err)
+	}
+	r2 := mustPrepare(t, m, assignment(withRun("01936f4e-0000-7000-8000-000000000002"), withContinue))
+	if r2.Reused || !r2.Adopted || read(t, filepath.Join(r2.Workdir, "one.txt")) != "1\n" {
+		t.Fatalf("reused=%v adopted=%v", r2.Reused, r2.Adopted)
+	}
+	if _, err := r2.Finalize(bg, FinalizeOptions{AutoCommit: true}); err != nil {
+		t.Fatal(err)
+	}
+}

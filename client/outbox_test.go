@@ -68,37 +68,6 @@ func TestOutboxFileIsPrivateAndAtomic(t *testing.T) {
 	}
 }
 
-// A crash between temp write and rename leaves only a temp file: the
-// previous report stays intact and the temp file is cleaned at open.
-func TestOutboxCrashLeftovers(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "outbox")
-	ob, err := OpenOutbox(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ob.Put(CompleteReport(runA, completeReq())); err != nil {
-		t.Fatal(err)
-	}
-	torn := filepath.Join(dir, tmpPrefix+runA+".json-123")
-	if err := os.WriteFile(torn, []byte(`{"version":1,"run_id":"`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ob2, err := OpenOutbox(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(torn); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("temp file not cleaned")
-	}
-	ids, _ := ob2.Pending()
-	if len(ids) != 1 || ids[0] != runA {
-		t.Errorf("pending %v", ids)
-	}
-	if r, err := ob2.Get(runA); err != nil || r.Complete.Output != "done" {
-		t.Errorf("report damaged: %v", err)
-	}
-}
-
 func TestOutboxRejectsUnsafeRunIDs(t *testing.T) {
 	ob := openTestOutbox(t)
 	for _, id := range []string{"../x", "a/b", "", ".hidden", "..", "a..b"} {
@@ -178,6 +147,16 @@ func ok200(w http.ResponseWriter) { writeJSON(w, 200, arp.TerminalState{Status: 
 func already(w http.ResponseWriter) {
 	writeJSON(w, 200, arp.TerminalState{Status: arp.StatusFailed, AlreadyTerminal: true})
 }
+func alreadyCompleted(w http.ResponseWriter) {
+	writeJSON(w, 200, arp.TerminalState{Status: arp.StatusCompleted, AlreadyTerminal: true})
+}
+
+// bare404 is a 404 that is not an ARP answer (e.g. a proxy page).
+func bare404(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = w.Write([]byte("<h1>404 Not Found</h1>"))
+}
 func status(code int, c arp.ErrorCode) func(http.ResponseWriter) {
 	return func(w http.ResponseWriter) { writeProblem(w, code, c) }
 }
@@ -191,7 +170,10 @@ func TestDeliverOutcomes(t *testing.T) {
 		calls    int
 	}{
 		{"delivered", []func(http.ResponseWriter){ok200}, OutcomeDelivered, false, 1},
-		{"already terminal is success", []func(http.ResponseWriter){already}, OutcomeDelivered, false, 1},
+		{"already terminal with the same status is delivered", []func(http.ResponseWriter){alreadyCompleted}, OutcomeDelivered, false, 1},
+		{"already terminal with another status is superseded", []func(http.ResponseWriter){already}, OutcomeSuperseded, false, 1},
+		{"bare 404 is transient", []func(http.ResponseWriter){bare404}, OutcomePending, true, 6},
+		{"404 not_found is a rejection", []func(http.ResponseWriter){status(404, arp.CodeNotFound)}, OutcomePending, true, 1},
 		{"stale is dropped silently", []func(http.ResponseWriter){status(409, arp.CodeStaleDispatch)}, OutcomeStale, false, 1},
 		{"transient then ok", []func(http.ResponseWriter){status(503, ""), status(500, ""), ok200}, OutcomeDelivered, false, 3},
 		// Lesson 22: a success that cannot be delivered stays on disk.
@@ -410,7 +392,7 @@ func TestTransientNeverBecomesFailLesson22(t *testing.T) {
 
 func TestReplayOutboxMixed(t *testing.T) {
 	srv := newOutcomeServer(t)
-	srv.on(runA, already)
+	srv.on(runA, alreadyCompleted)
 	srv.on(runB, status(409, arp.CodeStaleDispatch))
 	srv.on(runC, status(503, ""))
 	c := newTestClient(t, srv.URL, nil)
@@ -547,6 +529,36 @@ func TestCompleteRunFinalStatusLesson23(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 	})
+	t.Run("bare 404 on the check does not lose the success", func(t *testing.T) {
+		srv := newOutcomeServer(t)
+		srv.on(runA, bare404, ok200)
+		c := newTestClient(t, srv.URL, nil)
+		d, err := c.CompleteRun(context.Background(), openTestOutbox(t), runA, completeReq())
+		if err != nil || d.Outcome != OutcomeDelivered {
+			t.Fatalf("%v %v", d, err)
+		}
+	})
+	for _, st := range []arp.RunStatus{arp.StatusCompleted, arp.StatusFailed, arp.StatusCancelled} {
+		t.Run("already "+string(st), func(t *testing.T) {
+			srv := newOutcomeServer(t)
+			srv.on(runA, func(w http.ResponseWriter) {
+				writeJSON(w, 200, arp.StatusResponse{Status: st, CancelRequested: st == arp.StatusCancelled})
+			})
+			c := newTestClient(t, srv.URL, nil)
+			ob := openTestOutbox(t)
+			_, err := c.CompleteRun(context.Background(), ob, runA, completeReq())
+			var te *RunTerminalError
+			if !errors.Is(err, ErrRunTerminal) || errors.Is(err, ErrCancelRequested) || !errors.As(err, &te) || te.Status != st {
+				t.Fatalf("got %v", err)
+			}
+			if len(srv.Requests()) != 1 {
+				t.Errorf("paths %v", srv.Paths())
+			}
+			if ids, _ := ob.Pending(); len(ids) != 0 {
+				t.Errorf("stored %v", ids)
+			}
+		})
+	}
 }
 
 func TestRunOutboxRetriesUntilEmpty(t *testing.T) {
@@ -576,5 +588,211 @@ func TestRunOutboxRetriesUntilEmpty(t *testing.T) {
 	}
 	if d := ar.Delays(); len(d) < 2 || d[0] != 4*time.Second || d[1] != 5*time.Second {
 		t.Errorf("replay backoff %v", d)
+	}
+}
+
+// A 200 already_terminal whose status is not the one the report sets is a
+// distinct outcome: the report is dropped (nothing more can be done) and the
+// caller learns the server's status.
+func TestDeliverSuperseded(t *testing.T) {
+	cases := []struct {
+		name   string
+		report Report
+		server arp.RunStatus
+		want   Outcome
+	}{
+		{"complete vs failed", CompleteReport(runA, completeReq()), arp.StatusFailed, OutcomeSuperseded},
+		{"complete vs cancelled", CompleteReport(runA, completeReq()), arp.StatusCancelled, OutcomeSuperseded},
+		{"fail vs completed", FailReport(runA, arp.FailRequest{DispatchToken: "d", FailureReason: arp.FailAgentError}), arp.StatusCompleted, OutcomeSuperseded},
+		{"fail vs failed", FailReport(runA, arp.FailRequest{DispatchToken: "d", FailureReason: arp.FailAgentError}), arp.StatusFailed, OutcomeDelivered},
+		{"cancel-ack vs cancelled", CancelAckReport(runA, arp.CancelAckRequest{DispatchToken: "d"}), arp.StatusCancelled, OutcomeDelivered},
+		{"cancel-ack vs completed", CancelAckReport(runA, arp.CancelAckRequest{DispatchToken: "d"}), arp.StatusCompleted, OutcomeSuperseded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newOutcomeServer(t)
+			srv.on(runA, func(w http.ResponseWriter) {
+				writeJSON(w, 200, arp.TerminalState{Status: tc.server, AlreadyTerminal: true})
+			})
+			c := newTestClient(t, srv.URL, nil)
+			ob := openTestOutbox(t)
+			d, err := c.Deliver(context.Background(), ob, tc.report)
+			if err != nil || d.Outcome != tc.want || d.State.Status != tc.server {
+				t.Fatalf("delivery %+v %v, want %v", d, err, tc.want)
+			}
+			if p, _ := ob.Pending(); len(p) != 0 {
+				t.Errorf("report kept: %v", p)
+			}
+		})
+	}
+
+	// Replay reports it separately.
+	srv := newOutcomeServer(t)
+	srv.on(runA, already)
+	c := newTestClient(t, srv.URL, nil)
+	ob := openTestOutbox(t)
+	_ = ob.Put(CompleteReport(runA, completeReq()))
+	res, err := c.ReplayOutbox(context.Background(), ob)
+	if err != nil || strings.Join(res.Superseded, ",") != runA || len(res.Delivered) != 0 {
+		t.Fatalf("replay %+v %v", res, err)
+	}
+	if p, _ := ob.Pending(); len(p) != 0 {
+		t.Errorf("report kept: %v", p)
+	}
+}
+
+// A bare 404 (not an ARP answer) never counts toward quarantine, however
+// long it lasts; a 404 not_found does.
+func TestBare404NeverQuarantines(t *testing.T) {
+	srv := newOutcomeServer(t)
+	srv.on(runA, bare404)
+	clock := newFakeClock()
+	c := newTestClient(t, srv.URL, func(o *Options) { o.Now = clock.Now; o.OutboxRetry = Backoff{Attempts: 1} })
+	ob := openTestOutbox(t)
+	_ = ob.Put(CompleteReport(runA, completeReq()))
+	for i := 0; i < 6; i++ {
+		res, err := c.ReplayOutbox(context.Background(), ob)
+		if err != nil || strings.Join(res.Pending, ",") != runA {
+			t.Fatalf("replay %d: %+v %v", i, res, err)
+		}
+		clock.Advance(10 * time.Minute)
+	}
+	if r, err := ob.Get(runA); err != nil || len(r.Rejections) != 0 {
+		t.Fatalf("report %+v %v", r, err)
+	}
+	if q, _ := ob.Quarantined(); len(q) != 0 {
+		t.Fatalf("quarantined %v", q)
+	}
+}
+
+func writeTemp(t *testing.T, dir, runID, suffix string, data []byte, mod time.Time) string {
+	t.Helper()
+	p := filepath.Join(dir, tmpPrefix+runID+reportExt+"-"+suffix)
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !mod.IsZero() {
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return p
+}
+
+func reportJSON(t *testing.T, r Report) []byte {
+	t.Helper()
+	r.Version = reportVersion
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// A crash after the fsync of the temp file but before its rename leaves the
+// only copy of the report there: OpenOutbox adopts it.
+func TestOutboxAdoptsValidTemp(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	old := CompleteReport(runA, arp.CompleteRequest{DispatchToken: "dt", Output: "old"})
+	newer := CompleteReport(runA, arp.CompleteRequest{DispatchToken: "dt", Output: "new"})
+	p1 := writeTemp(t, dir, runA, "1", reportJSON(t, old), now.Add(-time.Minute))
+	p2 := writeTemp(t, dir, runA, "2", reportJSON(t, newer), now)
+	ob, err := OpenOutbox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := ob.Get(runA)
+	if err != nil || r.Complete.Output != "new" {
+		t.Fatalf("adopted %+v %v", r, err)
+	}
+	for _, p := range []string{p1, p2} {
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("temp %s left behind", p)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(dir, runA+reportExt)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("adopted file %v %v", fi, err)
+	}
+	if ids, _ := ob.Pending(); strings.Join(ids, ",") != runA {
+		t.Errorf("pending %v", ids)
+	}
+}
+
+// A valid temp next to an existing report file: the report file was the
+// last commit, the temp is removed.
+func TestOutboxTempWithFinalIsDeleted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	ob, err := OpenOutbox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ob.Put(CompleteReport(runA, completeReq())); err != nil {
+		t.Fatal(err)
+	}
+	p := writeTemp(t, dir, runA, "9", reportJSON(t, CompleteReport(runA, arp.CompleteRequest{DispatchToken: "dt", Output: "temp"})), time.Time{})
+	ob2, err := OpenOutbox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("temp not removed")
+	}
+	if r, err := ob2.Get(runA); err != nil || r.Complete.Output != "done" {
+		t.Errorf("report %+v %v", r, err)
+	}
+	if c, _ := ob2.Corrupt(); len(c) != 0 {
+		t.Errorf("corrupt %v", c)
+	}
+}
+
+// A crash between temp write and rename may leave a torn temp file: it is
+// moved to corrupt/ for diagnosis, never deleted, and the previous report
+// stays intact.
+func TestOutboxCrashLeftovers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	ob, err := OpenOutbox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ob.Put(CompleteReport(runA, completeReq())); err != nil {
+		t.Fatal(err)
+	}
+	torn := writeTemp(t, dir, runA, "123", []byte(`{"version":1,"run_id":"`), time.Time{})
+	// Valid JSON but a report of another run than the file name says.
+	other := writeTemp(t, dir, runB, "7", reportJSON(t, CompleteReport(runC, completeReq())), time.Time{})
+	empty := writeTemp(t, dir, runC, "8", nil, time.Time{})
+	ob2, err := OpenOutbox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{torn, other, empty} {
+		if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("temp %s still in the outbox", p)
+		}
+		moved := filepath.Join(dir, corruptDir, strings.TrimPrefix(filepath.Base(p), "."))
+		if _, err := os.Stat(moved); err != nil {
+			t.Errorf("not kept for diagnosis: %v", err)
+		}
+	}
+	if c, _ := ob2.Corrupt(); len(c) != 3 {
+		t.Errorf("corrupt %v", c)
+	}
+	ids, _ := ob2.Pending()
+	if len(ids) != 1 || ids[0] != runA {
+		t.Errorf("pending %v", ids)
+	}
+	if r, err := ob2.Get(runA); err != nil || r.Complete.Output != "done" {
+		t.Errorf("report damaged: %v", err)
+	}
+	// Opening again is a no-op.
+	if _, err := OpenOutbox(dir); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := ob2.Corrupt(); len(c) != 3 {
+		t.Errorf("corrupt after reopen %v", c)
 	}
 }

@@ -54,6 +54,30 @@ type Outcome struct {
 	Cleanup string
 	// Worktree is the worktree root (kept on disk until GC).
 	Worktree string
+	// BaselineLost: Head no longer contains Baseline (the agent reset,
+	// rebased or squashed the branch away from the starting state, which may
+	// hold the developer's uncommitted edits). The branch is not deliverable:
+	// fail the run with BaselineErr (failure_reason workspace_error) instead
+	// of reporting it. BaselineLostRef pins the head; Finalize does not fail.
+	BaselineLost    bool
+	BaselineLostRef string
+}
+
+// Deliverable reports whether the branch can be reported as the run's work
+// (ARP §11): it moved past the baseline and still contains it.
+func (o *Outcome) Deliverable() bool {
+	return o != nil && o.HasWork && !o.BaselineLost
+}
+
+// BaselineErr returns, when the baseline was lost, an error matching
+// ErrBaselineLost and ErrWorkspace (FailureReason gives workspace_error)
+// whose message explains what happened and where the head is saved; nil
+// otherwise.
+func (o *Outcome) BaselineErr() error {
+	if o == nil || !o.BaselineLost {
+		return nil
+	}
+	return wrap("finalize", worktree.BaselineLostError(o.Branch, o.Baseline, o.Head, o.BaselineLostRef))
 }
 
 // Finalize ends the run on every exit (success, failure, cancellation),
@@ -102,6 +126,11 @@ func (r *Run) finalize(ctx context.Context, opts FinalizeOptions) (*Outcome, err
 		out.Head, out.HasWork, out.AutoCommit = res.Head, res.HasWork, res.AutoCommit
 		out.LeftoversRef, out.Leftovers = res.LeftoversRef, res.Leftovers
 		out.Secrets, out.OverLimit, out.OverLimitReason = res.Secrets, res.OverLimit, res.OverLimitReason
+		out.BaselineLost, out.BaselineLostRef = res.BaselineLost, res.BaselineLostRef
+		if res.BaselineLost {
+			m.log.Warn("workspace: branch no longer contains its baseline", "run_id", r.runID,
+				"branch", res.Branch, "baseline", res.Baseline, "head", res.Head, "ref", res.BaselineLostRef)
+		}
 		if len(res.Secrets) > 0 {
 			m.log.Warn("workspace: files that look like secrets kept out of the branch", "run_id", r.runID,
 				"files", res.Secrets, "ref", res.LeftoversRef)

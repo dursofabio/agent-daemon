@@ -3,7 +3,8 @@
 //
 // Redaction is best effort and pattern based: it targets well-known
 // credential shapes (cloud access key ids, PEM private keys, "sk-" API keys,
-// JWTs, Bearer/Basic credentials, ARP device and run tokens, connection
+// prefixed tokens such as "<host>_pat_…", "xapp-…" or "sk_live_…", JWTs,
+// Bearer/Basic credentials, ARP device and run tokens, connection
 // strings with a password, sensitive KEY=value assignments). The server
 // re-applies its own redaction before storing, so false negatives are
 // tolerated; false positives are kept rare on purpose (numbers, UUIDs, git
@@ -91,10 +92,19 @@ var rules = []rule{
 	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{20,}`), hint: contains("sk-")},
 	// Cloud access key ids (20 chars, fixed 4-letter prefixes).
 	{re: regexp.MustCompile(`\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b`)},
-	// Cloud API keys with the "AIza" prefix.
-	{re: regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{35}\b`), hint: contains("AIza")},
-	// Source-hosting personal access tokens and chat-bot tokens.
-	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_\-]{20,}|xox[abposr]-[A-Za-z0-9\-]{10,})`), hint: contains("_", "-")},
+	// Cloud API keys with the "AIza" prefix. No trailing \b: the key
+	// alphabet includes "-", so a key ending with it has no word boundary
+	// after it.
+	{re: regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{35}`), hint: contains("AIza")},
+	// Source-hosting personal access tokens and chat-app tokens (bot, user,
+	// app-level and refresh shapes: "xox?-", "xapp-").
+	{re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_\-]{20,}|xox[a-z]-[A-Za-z0-9\-]{10,}|xapp-[A-Za-z0-9\-]{10,})`), hint: contains("_", "-")},
+	// Prefixed fine-grained personal access tokens: "<host>_pat_" followed
+	// by a long random tail.
+	{re: regexp.MustCompile(`\b[a-z]{2,16}_pat_[A-Za-z0-9_]{30,}`), hint: contains("_pat_")},
+	// Payment-style secret and restricted keys for live mode: "sk_live_",
+	// "rk_live_".
+	{re: regexp.MustCompile(`\b[rs]k_live_[A-Za-z0-9]{16,}`), hint: contains("k_live_")},
 	// Sensitive KEY=value / KEY: value / "key": "value" assignments. Only
 	// the value is replaced; the key (and any prefix such as "DB_" in
 	// "DB_PASSWORD") stays. The keyword must be followed directly by the

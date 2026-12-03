@@ -1,6 +1,7 @@
 package conformance_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -8,10 +9,12 @@ import (
 	"github.com/dursofabio/agent-daemon/client"
 )
 
-// README §6.1/§6.2: heartbeat before registration → 404 (re-register);
-// queued commands are delivered once, unknown types pass through for the
-// caller to ignore; an active run the server considers terminal brings
-// stop_run.
+// README §6.1/§6.2: heartbeat before registration → 404 (re-register).
+// Lesson 32: commands are level-triggered, repeated after a lost response
+// until their condition clears (refresh_runtimes: next register;
+// update_available: ARP-Client reports the version); unknown types pass
+// through for the caller to ignore; an active run the server considers
+// terminal brings stop_run.
 func TestHeartbeatCommands(t *testing.T) {
 	ctx := ctxT(t)
 	h := newHarness(t)
@@ -24,6 +27,13 @@ func TestHeartbeatCommands(t *testing.T) {
 		}
 		return resp
 	}
+	types := func(resp arp.HeartbeatResponse) []string {
+		var out []string
+		for _, cmd := range resp.Commands {
+			out = append(out, cmd.Type)
+		}
+		return out
+	}
 
 	if _, err := c.Heartbeat(ctx, arp.HeartbeatRequest{}); !client.IsNotFound(err) {
 		t.Fatalf("heartbeat before register: %v, want 404", err)
@@ -34,29 +44,38 @@ func TestHeartbeatCommands(t *testing.T) {
 	h.fb.QueueCommand(daemonID, arp.Command{Type: arp.CmdRefreshRuntimes})
 	h.fb.QueueCommand(daemonID, arp.Command{Type: arp.CmdUpdateAvailable, Version: "9.9.9", URL: "https://example.com/u", Signature: "sig"})
 	h.fb.QueueCommand(daemonID, arp.Command{Type: "future_command"})
-	h.fb.QueueCommand(daemonID, arp.Command{Type: arp.CmdStopRun, RunID: "r-queued"})
+
+	// The first response is lost on the way back: nothing is lost.
+	h.loseResponses("POST", arp.PathHeartbeat(daemonID), 1)
+	_, _ = c.Heartbeat(ctx, arp.HeartbeatRequest{})
 	resp := hb()
 	if !resp.ServerTime.Equal(h.clk.Now()) || len(resp.ServerCapabilities) == 0 {
 		t.Fatalf("heartbeat: %+v", resp)
 	}
-	want := []string{arp.CmdRefreshRuntimes, arp.CmdUpdateAvailable, "future_command", arp.CmdStopRun}
-	if len(resp.Commands) != len(want) {
-		t.Fatalf("commands: %+v", resp.Commands)
-	}
-	for i, cmd := range resp.Commands {
-		if cmd.Type != want[i] {
-			t.Fatalf("command %d: %+v, want %s", i, cmd, want[i])
-		}
+	want := []string{arp.CmdRefreshRuntimes, arp.CmdUpdateAvailable, "future_command"}
+	if got := types(resp); !slices.Equal(got, want) {
+		t.Fatalf("commands after a lost response: %v, want %v", got, want)
 	}
 	if u := resp.Commands[1]; u.Version != "9.9.9" || u.URL == "" || u.Signature != "sig" {
 		t.Fatalf("update_available: %+v", u)
 	}
-	if s := resp.Commands[3]; s.RunID != "r-queued" {
-		t.Fatalf("stop_run: %+v", s)
+	if got := types(hb()); !slices.Equal(got, want) {
+		t.Fatalf("commands repeated: %v, want %v", got, want)
 	}
-	if again := hb(); len(again.Commands) != 0 {
-		t.Fatalf("commands delivered twice: %+v", again.Commands)
+	// register clears refresh_runtimes.
+	h.register(c)
+	if got := types(hb()); !slices.Equal(got, want[1:]) {
+		t.Fatalf("after register: %v", got)
 	}
+	// A daemon reporting version 9.9.9 clears update_available.
+	updated := h.client(func(o *client.Options) { o.ClientName = client.ClientString("agentd-conformance", "9.9.9") })
+	if _, err := updated.Heartbeat(ctx, arp.HeartbeatRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := types(hb()); !slices.Equal(got, want[2:]) {
+		t.Fatalf("after the update: %v", got)
+	}
+	h.fb.WithdrawCommand(daemonID, arp.Command{Type: "future_command"})
 
 	// One run still running, one completed, one cancelled by the sweeper:
 	// the daemon reports all three as active.
@@ -82,6 +101,13 @@ func TestHeartbeatCommands(t *testing.T) {
 	}
 	if len(stops) != 2 || !stops[done.Run.ID] || !stops[gone.Run.ID] {
 		t.Fatalf("stop_run for terminal runs only: %+v", resp.Commands)
+	}
+	// stop_run is repeated while the daemon lists the run, then stops.
+	if again := hb(live.Run.ID, done.Run.ID); len(again.Commands) != 1 || again.Commands[0].RunID != done.Run.ID {
+		t.Fatalf("stop_run repeated: %+v", again.Commands)
+	}
+	if again := hb(live.Run.ID); len(again.Commands) != 0 {
+		t.Fatalf("stop_run after the run left active_run_ids: %+v", again.Commands)
 	}
 	if s := h.state(live.Run.ID); s.Status != arp.StatusRunning {
 		t.Fatalf("live run: %s", s.Status)

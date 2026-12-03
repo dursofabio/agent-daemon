@@ -74,8 +74,9 @@ type WakeOptions struct {
 
 // RunWake keeps the wake channel open until ctx ends, reconnecting with
 // backoff. It returns ctx's error, ErrNoWakeTransport, or a permanent
-// error (401, 403, 404: the transport is unsupported or the token is
-// wrong); polling must continue in every case.
+// error (401 token_*, 403, 404 not_found: the transport is unsupported or
+// the token is wrong); polling must continue in every case. A 401 or 404
+// without the ARP problem code is transient and only causes a reconnection.
 //
 // The wake channel never carries claims: it only signals the caller.
 func (c *Client) RunWake(ctx context.Context, opts WakeOptions) error {
@@ -206,11 +207,7 @@ func (c *Client) serveSSE(ctx context.Context, opts WakeOptions, onReady func())
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		e := c.decodeError(op, resp)
-		if e.StatusCode == http.StatusUnauthorized && c.onUnauth != nil {
-			c.onUnauth(e)
-		}
-		return e
+		return c.responseError(op, resp)
 	}
 	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt != "text/event-stream" {
 		return fmt.Errorf("arp client: wake: unexpected content type %q", resp.Header.Get("Content-Type"))
@@ -336,11 +333,8 @@ func (c *Client) serveWebSocket(ctx context.Context, opts WakeOptions, onReady f
 			if resp.Body != nil {
 				defer resp.Body.Close()
 			}
-			e := c.decodeError(http.MethodGet+" "+arp.PathWake(c.daemonID), resp)
+			e := c.responseError(http.MethodGet+" "+arp.PathWake(c.daemonID), resp)
 			e.Err = err
-			if e.StatusCode == http.StatusUnauthorized && c.onUnauth != nil {
-				c.onUnauth(e)
-			}
 			return e
 		}
 		return &Error{Op: "GET " + arp.PathWake(c.daemonID), Err: err, canceled: ctx.Err() != nil}

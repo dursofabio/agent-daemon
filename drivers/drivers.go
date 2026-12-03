@@ -140,7 +140,12 @@ func DenyAll(context.Context, PermissionRequest) PermissionDecision {
 
 // Limits bound a session. Zero means "no limit".
 type Limits struct {
-	IdleTimeout time.Duration // no output from the agent for this long -> timeout
+	// IdleTimeout: no output from the agent for this long -> timeout. Paused
+	// while a permission decision awaits OnPermission; not running once the
+	// result is in (the run is decided, only the exit is awaited).
+	IdleTimeout time.Duration
+	// HardTimeout bounds the whole run; after the result it only stops a
+	// slow exit, without turning the run into a timeout.
 	HardTimeout time.Duration
 }
 
@@ -167,7 +172,10 @@ type RunSpec struct {
 
 	// ExtraArgs are appended after filtering against the provider's blocklist.
 	ExtraArgs []string
-	// Env is merged over the filtered parent environment.
+	// Env is merged over the filtered parent environment. The daemon's own
+	// variables are never inherited from the parent: pass here, on purpose,
+	// only what the agent needs. A driver may force a few variables that
+	// keep its invariants (e.g. no background tasks), whatever Env says.
 	Env map[string]string
 
 	OnPermission PermissionFunc

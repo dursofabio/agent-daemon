@@ -214,15 +214,15 @@ Proposta:
 | Fase | Comportamento |
 |---|---|
 | Registrazione | `register` con `daemon_id` persistente (UUIDv7 su file 0600) e runtime rilevati (provider, versione). Header `ARP-Capabilities` |
-| Heartbeat | ogni 15 s. La risposta porta comandi pendenti e `server_capabilities` |
+| Heartbeat | ogni 15 s, con `active_run_ids` = ogni run dal claim fino alla consegna dell'esito. La risposta porta `server_capabilities` e i comandi, **ripetuti** finché la loro condizione vale: vanno trattati come idempotenti |
 | Claim | **batch** (`runtime_ids`, `max_runs`), **solo con slot già occupato**: un task assegnato non resta mai in `dispatched` senza capacità. Poll ogni 30 s, immediato su `run.available` |
-| Preparazione | lease rinnovabile ogni 15 s (lato server dura 45 s) mentre si prepara la worktree |
+| Preparazione | lease rinnovabile ogni 15 s (lato server dura 45 s) mentre si prepara la worktree. Con il lease vivo il server non applica `dispatch_timeout`: il limite è del daemon (`prepare_max_s`, 600 s), oltre il quale fa `fail` con `workspace_error` o `asset_unavailable` |
 | Start | `start` con `runtime_id` + `dispatch_token` come **fencing token**: 409 = claim perso, si scarta tutto in silenzio |
 | Eventi | batch ogni 150–500 ms, `seq` per run assegnato dal daemon, timestamp al momento dell'osservazione, input dei tool **redatti sul daemon**. Batch persi = buchi nei `seq` tollerati dal server |
 | Uso dei token | snapshot cumulativi, il server sovrascrive (replay sicuro) |
-| Esito | `complete` / `fail` / `cancel-ack` con retry e backoff, più un **outbox durevole su disco** (un file 0600 per run, fsync, rename atomico), rigiocato all'avvio e a ogni riconnessione. "Già terminale" = successo |
-| Cancellazione | poll di `status` ogni 5 s. Gli errori di rete **non** fermano l'agente. Controllo finale prima di `complete` |
-| Crash | all'avvio `recover-orphans`, che fallisce e ritenta le run rimaste orfane |
+| Esito | `complete` / `fail` / `cancel-ack` con retry e backoff, più un **outbox durevole su disco** (un file 0600 per run, fsync, rename atomico), rigiocato all'avvio e a ogni riconnessione. "Già terminale" = consegnato; con uno stato diverso l'esito è scavalcato e si scarta |
+| Cancellazione | poll di `status` ogni 5 s. Stato terminale o 404 `not_found` = fermare subito l'agente, senza `cancel-ack`. Gli errori di rete, e i 404/401 senza problem document, **non** fermano l'agente. Controllo finale prima di `complete` |
+| Crash | all'avvio `recover-orphans`, che fallisce e ritenta le run rimaste orfane. Un lock esclusivo per (server, profilo) impedisce che due processi con lo stesso `daemon_id` girino insieme |
 | Sicurezza | token del daemon (lunga durata, nel keychain) **≠ token della run** (creato al claim, l'unico dato all'agente, muore con la run). **Il daemon non avvia l'agente senza token di run** |
 
 **Capability:**
@@ -278,8 +278,10 @@ Questa sezione descrive cosa deve garantire **qualsiasi** server che implementa 
 
 **Sweeper (processo periodico, ogni 30 s):**
 - runtime stantio dopo 150 s;
-- `dispatched` con lease scaduto → fallita dopo 300 s, oppure **riconsegnata** dopo 90 s;
-- `running` **mai uccisa a orologio se il runtime è vivo**;
+- `dispatched` con lease **vivo** → nessuna azione (il limite della preparazione lo impone il daemon con `prepare_max_s`);
+- `dispatched` senza lease vivo → fallita (`dispatch_timeout`) dopo 300 s dal dispatch con runtime vivo, oppure **riconsegnata** dopo 90 s senza contatti;
+- `running` **mai uccisa a orologio se il runtime è vivo**. Unica eccezione: la run che il daemon non elenca più in `active_run_ids` per 2 heartbeat dopo lo `start` → `failed(runtime_recovery)`;
+- un fallimento deciso dal server invalida il `dispatch_token`: le chiamate non terminali del vecchio daemon ricevono 409, gli esiti 200 `already_terminal`;
 - tolleranza alla disconnessione configurabile (default 3h);
 - le run `runtime_offline` vengono ritentate come `deferred` e promosse solo quando torna un heartbeat fresco.
 
@@ -294,7 +296,9 @@ Questa sezione descrive cosa deve garantire **qualsiasi** server che implementa 
 
 **Tempo reale:**
 - verso le interfacce (browser o altro): canale a scelta del server, fuori da ARP. Alla riconnessione si recupera con `GET runs/{id}/events?after_seq=`;
-- verso i daemon: solo il canale di sveglia di ARP (spec §9, `wake.sse` e/o `wake.websocket`), senza contenuto.
+- verso i daemon: solo il canale di sveglia di ARP (spec §9, `wake.sse` e/o `wake.websocket`), senza contenuto. Si sveglia all'accodamento e quando una run terminale sblocca lavoro in coda.
+
+**Errori:** 404 e 401 solo con problem document e solo per "risorsa inesistente" e "credenziale non valida"; gli errori interni e di storage sono 5xx. Un `daemon_id` appartiene a un solo utente: il pairing di un `daemon_id` altrui fallisce con 403.
 
 **Cosa fornisce l'app ospite** (resta fuori dalla parte ARP del server):
 - l'interfaccia `RunSubject`: payload del prompt e snapshot, chiave di serializzazione, autorizzazione;
@@ -367,6 +371,30 @@ Questa sezione descrive cosa deve garantire **qualsiasi** server che implementa 
 26. Su Windows non si sovrascrive un `.exe` in esecuzione: rinominarlo in `.old`, con rollback.
 27. Il cleanup del cgroup di systemd uccide un successore lanciato da sé: uscire con un codice dedicato e far riavviare a systemd.
 28. Una stringa di versione vuota provoca un ciclo di reload: non trattarla mai come un cambio.
+
+**Protocollo (bozza 0.3)**
+29. Un 404 o un 401 senza problem document viene da un intermediario: è transitorio, non distruttivo.
+30. Uno stato terminale al poll di `status` significa fermare subito l'agente, senza `cancel-ack`.
+31. Un solo processo per profilo: un secondo processo con lo stesso `daemon_id` farebbe fallire con `recover-orphans` le run vive del primo.
+32. I comandi dell'heartbeat si ripetono finché valgono: una risposta persa non deve perderli.
+33. Una run `running` dimenticata dal daemon (assente da `active_run_ids`) va chiusa dal server, o resta aperta per sempre.
+34. Un lease di preparazione vivo esenta dal `dispatch_timeout`: il limite della preparazione lo impone il daemon.
+
+**Driver Claude (verificate su 2.1.332)**
+35. Le regole `allow` nei file di settings (utente, progetto, locale) approvano i tool senza `can_use_tool`: si lancia con `--setting-sources ""` (le managed settings restano attive).
+36. Senza setting source il CLI non carica il `CLAUDE.md` della workdir: il brief si passa con `--append-system-prompt-file`.
+37. Letture nella workdir e comandi Bash di sola lettura sono approvati dal CLI senza passare dall'hook: la policy vede solo i tool che modificano.
+38. Il timer di inattività si sospende mentre una richiesta di permesso aspetta risposta, e non conta più dopo il frame `result`.
+39. I tool in background danno una risposta prematura: si forzano in primo piano e, se partono lo stesso, la run fallisce.
+40. Con più frame `result` decide il primo; l'uso dei token si somma da `model_usage_since_last_result`, per modello (questo sostituisce la "baseline" della lezione 10).
+41. Il rifiuto del modello dentro un sotto-agente non rende rifiutata né avvelenata la sessione principale.
+42. Un errore 400 sulla storia della conversazione avvelena la sessione; un `invalid_request_error` generico no.
+43. Le variabili del daemon (`AGENTD_*`, `ARP_*`) non arrivano mai all'agente, salvo quelle passate apposta.
+
+**Workspace**
+44. L'agente può riscrivere il branch sotto la baseline (reset, rebase): prima di consegnare il lavoro si verifica che la baseline sia ancora un antenato.
+45. Una worktree cancellata a mano resta registrata in git: si rimuove solo quella registrazione, se è nostra, mai con un `prune` globale.
+46. Un outbox che crasha fra fsync e rename lascia l'unica copia nel file temporaneo: all'avvio si adotta, non si cancella.
 
 ---
 

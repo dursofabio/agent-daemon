@@ -48,6 +48,14 @@ func (s *Server) Handler() http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if f, ok := s.takeFault(r); ok {
+			if f.raw {
+				if f.contentType != "" {
+					w.Header().Set("Content-Type", f.contentType)
+				}
+				w.WriteHeader(f.status)
+				_, _ = io.WriteString(w, f.body)
+				return
+			}
 			if f.status == http.StatusTooManyRequests {
 				w.Header().Set("Retry-After", "1")
 			}

@@ -15,6 +15,8 @@
 //   - Events are stored as received (after NUL stripping): server-side
 //     redaction (README §8) is out of scope for this fake.
 //   - Server-assigned ids are random UUIDs.
+//   - Claims are built under the single mutex and cannot fail per item, so
+//     the fake never produces a partial batch (README §6.3).
 package fakeboard
 
 import (
@@ -29,6 +31,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,8 +143,9 @@ type Server struct {
 	agents       map[string]*agent
 	runs         map[string]*run
 	runOrder     []*run
-	runTokens    map[string]*runToken // by sha256
-	commands     map[string][]arp.Command
+	runTokens    map[string]*runToken     // by sha256
+	commands     map[string][]arp.Command // pending, level-triggered (README §6.2)
+	owners       map[string]string        // daemon_id → user (README §4.1)
 	wakeSubs     map[string]map[*wakeSub]struct{}
 	faults       map[string]*fault
 	seq          int64
@@ -150,12 +154,14 @@ type Server struct {
 }
 
 type deviceToken struct {
+	user      string
 	daemonID  string
 	expiresAt time.Time
 	revoked   bool
 }
 
 type pairCode struct {
+	user      string
 	expiresAt time.Time
 	challenge string // empty: verifier not checked
 }
@@ -190,6 +196,15 @@ type run struct {
 	limits       arp.Limits
 	dispatchedAt time.Time
 	lastContact  time.Time // dispatch or lease renewal
+	leaseExp     time.Time // prepare lease; zero until the first renewal
+	// tokenRevoked is set when the server fails the run (sweeper,
+	// recover-orphans, forgotten run): non-terminal calls with the dispatch
+	// token get 409 stale_dispatch, terminal calls 200 already_terminal
+	// (README §6.4).
+	tokenRevoked bool
+	// missedBeats counts consecutive heartbeats, received after start, that
+	// did not list this running run in active_run_ids (README §6.2).
+	missedBeats  int
 	cancelAt     time.Time
 	finishedAt   time.Time
 	runTokenHash string
@@ -221,6 +236,7 @@ func New(opts Options) *Server {
 		runs:         map[string]*run{},
 		runTokens:    map[string]*runToken{},
 		commands:     map[string][]arp.Command{},
+		owners:       map[string]string{},
 		wakeSubs:     map[string]map[*wakeSub]struct{}{},
 		faults:       map[string]*fault{},
 		closed:       make(chan struct{}),
@@ -269,17 +285,31 @@ func hashToken(tok string) string {
 
 const deviceTokenTTL = 90 * 24 * time.Hour
 
-// AddDevice pre-pairs daemonID (skipping the browser login) and returns a new
-// device token for it.
+// DefaultUser owns the devices and pairing codes created without an explicit
+// user.
+const DefaultUser = "user"
+
+// AddDevice pre-pairs daemonID for DefaultUser (skipping the browser login)
+// and returns a new device token for it.
 func (s *Server) AddDevice(daemonID string) (deviceToken string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.issueDeviceTokenLocked(daemonID)
+	return s.AddDeviceForUser(DefaultUser, daemonID)
 }
 
-func (s *Server) issueDeviceTokenLocked(daemonID string) string {
+// AddDeviceForUser pre-pairs daemonID for user. It panics if daemonID
+// already belongs to another user (README §4.1).
+func (s *Server) AddDeviceForUser(user, daemonID string) (deviceToken string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if owner, ok := s.owners[daemonID]; ok && owner != user {
+		panic("fakeboard: daemon " + daemonID + " belongs to another user")
+	}
+	return s.issueDeviceTokenLocked(user, daemonID)
+}
+
+func (s *Server) issueDeviceTokenLocked(user, daemonID string) string {
+	s.owners[daemonID] = user
 	tok := newSecret(arp.DeviceTokenPrefix)
-	s.deviceTokens[hashToken(tok)] = &deviceToken{daemonID: daemonID, expiresAt: s.now().Add(deviceTokenTTL)}
+	s.deviceTokens[hashToken(tok)] = &deviceToken{user: user, daemonID: daemonID, expiresAt: s.now().Add(deviceTokenTTL)}
 	return tok
 }
 
@@ -308,19 +338,26 @@ func (s *Server) RevokeDevice(daemonID string) {
 
 const pairCodeTTL = 120 * time.Second
 
-// NewPairingCode returns a one-time code valid for 120 s (README §4.1) for
-// POST /pair/exchange. The PKCE verifier is only checked for length: use
-// NewPairingCodeS256 to also verify it against a challenge.
-func (s *Server) NewPairingCode() (code string) { return s.NewPairingCodeS256("") }
+// NewPairingCode returns a one-time code of DefaultUser valid for 120 s
+// (README §4.1) for POST /pair/exchange. The PKCE verifier is only checked
+// for length: use NewPairingCodeS256 to also verify it against a challenge.
+func (s *Server) NewPairingCode() (code string) { return s.NewPairingCodeFor(DefaultUser, "") }
 
 // NewPairingCodeS256 is NewPairingCode bound to a PKCE S256 code_challenge
 // (base64url without padding of SHA-256(code_verifier)). An empty challenge
 // disables the check.
 func (s *Server) NewPairingCodeS256(challenge string) (code string) {
+	return s.NewPairingCodeFor(DefaultUser, challenge)
+}
+
+// NewPairingCodeFor is NewPairingCodeS256 for the user who confirmed the
+// device in the browser. Exchanging it for a daemon_id that belongs to
+// another user fails with 403 forbidden.
+func (s *Server) NewPairingCodeFor(user, challenge string) (code string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	code = newSecret("pc_")
-	s.pairCodes[code] = &pairCode{expiresAt: s.now().Add(pairCodeTTL), challenge: challenge}
+	s.pairCodes[code] = &pairCode{user: user, expiresAt: s.now().Add(pairCodeTTL), challenge: challenge}
 	return code
 }
 
@@ -447,20 +484,23 @@ func defaultWorkspace(a *agent, spec RunSpec) arp.Workspace {
 // cancel_ack_timeout_s sweeper. Terminal runs are left alone.
 func (s *Server) RequestCancel(runID string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	r, ok := s.runs[runID]
 	if !ok {
+		s.mu.Unlock()
 		return
 	}
+	var n notifier
 	switch r.Status {
 	case arp.StatusQueued, arp.StatusDeferred, arp.StatusDispatched:
-		s.finishLocked(r, arp.StatusCancelled)
+		s.finishLocked(r, arp.StatusCancelled, &n)
 	case arp.StatusRunning:
 		if !r.CancelRequested {
 			r.CancelRequested = true
 			r.cancelAt = s.now()
 		}
 	}
+	s.mu.Unlock()
+	n.flush(s)
 }
 
 func (r *run) snapshot() RunState {
@@ -550,11 +590,65 @@ func (s *Server) Runtimes(daemonID string) []RuntimeState {
 	return out
 }
 
-// QueueCommand queues a command delivered on the next heartbeat of daemonID.
+// QueueCommand makes cmd pending for daemonID. Commands are level-triggered
+// (README §6.2): a pending command is repeated in every heartbeat response
+// until its condition clears:
+//   - refresh_runtimes: until the next register;
+//   - update_available: until the ARP-Client header reports cmd.Version, or
+//     WithdrawCommand;
+//   - any other type: until WithdrawCommand.
+//
+// stop_run is derived from active_run_ids at every heartbeat and does not
+// need to be queued. Queueing a command equal to a pending one is a no-op.
 func (s *Server) QueueCommand(daemonID string, cmd arp.Command) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.commands[daemonID] = append(s.commands[daemonID], cmd)
+	if !slices.Contains(s.commands[daemonID], cmd) {
+		s.commands[daemonID] = append(s.commands[daemonID], cmd)
+	}
+}
+
+// WithdrawCommand removes a pending command equal to cmd (for example an
+// update the server no longer offers).
+func (s *Server) WithdrawCommand(daemonID string, cmd arp.Command) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropCommandsLocked(daemonID, func(c arp.Command) bool { return c == cmd })
+}
+
+func (s *Server) dropCommandsLocked(daemonID string, drop func(arp.Command) bool) {
+	cmds := slices.DeleteFunc(s.commands[daemonID], drop)
+	if len(cmds) == 0 {
+		delete(s.commands, daemonID)
+		return
+	}
+	s.commands[daemonID] = cmds
+}
+
+// clearSatisfiedCommandsLocked drops the update_available commands whose
+// version the daemon now reports in ARP-Client (lesson 28: an empty version
+// never matches).
+func (s *Server) clearSatisfiedCommandsLocked(daemonID, clientHeader string) {
+	v := clientVersion(clientHeader)
+	if v == "" {
+		return
+	}
+	s.dropCommandsLocked(daemonID, func(c arp.Command) bool {
+		return c.Type == arp.CmdUpdateAvailable && c.Version == v
+	})
+}
+
+// clientVersion extracts the version from "name/version (os; arch)".
+func clientVersion(h string) string {
+	f := strings.Fields(h)
+	if len(f) == 0 {
+		return ""
+	}
+	_, v, ok := strings.Cut(f[0], "/")
+	if !ok {
+		return ""
+	}
+	return v
 }
 
 // StartSweeper runs Sweep every interval until ctx is done.
@@ -579,6 +673,12 @@ type fault struct {
 	status int
 	code   arp.ErrorCode
 	n      int
+
+	// raw faults imitate an intermediary (proxy, load balancer): the body
+	// is written as is, without a problem document.
+	raw         bool
+	contentType string
+	body        string
 }
 
 // FailNext makes the next n requests matching method and path (built with
@@ -591,6 +691,17 @@ func (s *Server) FailNext(method, path string, status int, code arp.ErrorCode, n
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.faults[method+" "+path] = &fault{status: status, code: code, n: n}
+}
+
+// FailNextRaw makes the next n requests matching method and path fail with
+// status, contentType and body written verbatim, as an intermediary in front
+// of the server would answer (for example a bare 404 or 401 from a proxy).
+// README §3: such answers carry no problem document and are transient for
+// the daemon.
+func (s *Server) FailNextRaw(method, path string, status int, contentType, body string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.faults[method+" "+path] = &fault{status: status, n: n, raw: true, contentType: contentType, body: body}
 }
 
 func (s *Server) takeFault(r *http.Request) (*fault, bool) {
@@ -624,12 +735,77 @@ func active(st arp.RunStatus) bool {
 }
 
 // finishLocked moves r to a terminal status and kills its run token
-// (README §7: valid only while the run is not terminal).
-func (s *Server) finishLocked(r *run, st arp.RunStatus) {
+// (README §7: valid only while the run is not terminal). When an active run
+// ends, the daemon is woken for queued work that the transition unblocked
+// (README §9.3).
+func (s *Server) finishLocked(r *run, st arp.RunStatus, n *notifier) {
+	wasActive := active(r.Status)
 	r.Status = st
 	r.finishedAt = s.now()
 	s.dropRunTokenLocked(r)
 	s.log.Debug("run terminal", "run", r.ID, "status", st, "reason", r.FailureReason)
+	if wasActive {
+		if rt := s.runtimes[r.RuntimeID]; rt != nil {
+			s.wakeUnblockedLocked(rt.daemonID, n)
+		}
+	}
+}
+
+// wakeUnblockedLocked sends run.available, once per runtime, for every
+// queued run of daemonID that a claim could take now.
+func (s *Server) wakeUnblockedLocked(daemonID string, n *notifier) {
+	now := s.now()
+	if s.countActiveLocked(func(o *run) bool { return s.daemonOfLocked(o) == daemonID }) >= s.cfg.MaxConcurrentRuns {
+		return
+	}
+	for _, q := range s.runOrder {
+		if q.Status == arp.StatusQueued && s.daemonOfLocked(q) == daemonID && s.claimableLocked(q, now) {
+			n.wakeRuntime(daemonID, q.RuntimeID)
+		}
+	}
+}
+
+func (s *Server) daemonOfLocked(r *run) string {
+	if rt := s.runtimes[r.RuntimeID]; rt != nil {
+		return rt.daemonID
+	}
+	return ""
+}
+
+func (s *Server) countActiveLocked(match func(*run) bool) int {
+	c := 0
+	for _, r := range s.runOrder {
+		if active(r.Status) && match(r) {
+			c++
+		}
+	}
+	return c
+}
+
+// claimableLocked reports whether the queued run r passes every per-run
+// condition of the claim (README §6.3): agent still bound to the runtime,
+// runtime fresh, agent and runtime concurrency, no other active run for the
+// same agent and subject. The per-daemon limit is checked by the callers.
+func (s *Server) claimableLocked(r *run, now time.Time) bool {
+	a := s.agents[r.AgentID]
+	rt := s.runtimes[r.RuntimeID]
+	switch {
+	case a == nil || rt == nil:
+		return false
+	case a.runtimeID != r.RuntimeID:
+		return false
+	case !s.freshLocked(rt, now):
+		return false
+	case s.countActiveLocked(func(o *run) bool { return o.AgentID == a.id }) >= a.spec.Concurrency:
+		return false
+	case s.rtLimit > 0 && s.countActiveLocked(func(o *run) bool { return o.RuntimeID == rt.id }) >= s.rtLimit:
+		return false
+	case s.countActiveLocked(func(o *run) bool {
+		return o.AgentID == a.id && o.Subject.Type == r.Subject.Type && o.Subject.ID == r.Subject.ID
+	}) > 0:
+		return false
+	}
+	return true
 }
 
 func (s *Server) dropRunTokenLocked(r *run) {
@@ -654,9 +830,21 @@ type pendingWake struct {
 func (n *notifier) queued(s *Server, r *run) {
 	n.queuedRuns = append(n.queuedRuns, r.snapshot())
 	if rt, ok := s.runtimes[r.RuntimeID]; ok {
-		data, _ := json.Marshal(arp.RunAvailableData{RuntimeID: rt.id})
-		n.wakes = append(n.wakes, pendingWake{rt.daemonID, arp.WakeMessage{Event: arp.WakeRunAvailable, Data: data}})
+		n.wakeRuntime(rt.daemonID, rt.id)
 	}
+}
+
+// wakeRuntime adds run.available{runtimeID} for daemonID, at most once per
+// runtime in a critical section.
+func (n *notifier) wakeRuntime(daemonID, runtimeID string) {
+	data, _ := json.Marshal(arp.RunAvailableData{RuntimeID: runtimeID})
+	w := pendingWake{daemonID, arp.WakeMessage{Event: arp.WakeRunAvailable, Data: data}}
+	for _, o := range n.wakes {
+		if o.daemonID == w.daemonID && o.msg.Event == w.msg.Event && string(o.msg.Data) == string(w.msg.Data) {
+			return
+		}
+	}
+	n.wakes = append(n.wakes, w)
 }
 
 // flush publishes "queued" first and only then wakes daemons (README §9.3).

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -47,8 +48,11 @@ type Options struct {
 	Capabilities []string
 
 	// HTTPClient is used for ordinary requests. Default: a client with a
-	// 60 s timeout. The wake channel derives a client without Timeout from
-	// it (a stream must not have a total deadline).
+	// 60 s timeout and its own transport. The wake channel and FetchSkill
+	// derive a client without Timeout from it (a stream or a large download
+	// must not have a total deadline). After repeated network failures of
+	// Heartbeat its CloseIdleConnections is called, so a pooled socket that
+	// died with a sleep or a network change is not reused.
 	HTTPClient *http.Client
 
 	// Now is the clock (default time.Now).
@@ -61,8 +65,10 @@ type Options struct {
 	// Logger receives diagnostics. Default: discard.
 	Logger *slog.Logger
 
-	// OnUnauthorized, if set, is called (synchronously) for every 401: the
-	// daemon must stop claiming and ask for a new login (README §4.3).
+	// OnUnauthorized, if set, is called (synchronously) for every 401 with
+	// code token_invalid or token_expired: the daemon must stop claiming and
+	// ask for a new login (README §4.3). A 401 without such a problem
+	// document is transient and does not trigger it.
 	OnUnauthorized func(err error)
 
 	// OutboxRetry is the backoff used by Deliver for a terminal report
@@ -70,7 +76,17 @@ type Options struct {
 	OutboxRetry Backoff
 	// ReplayMaxBackoff caps the backoff of RunOutbox (default 5 min).
 	ReplayMaxBackoff time.Duration
+
+	// DownloadIdleTimeout bounds, for FetchSkill, both the wait for the
+	// response headers and every pause between body bytes (default 60 s).
+	// There is no total deadline: large bundles on slow links are fine as
+	// long as bytes keep coming.
+	DownloadIdleTimeout time.Duration
 }
+
+// heartbeatNetFailuresBeforeReset is the number of consecutive network
+// failures of Heartbeat after which idle keep-alive connections are closed.
+const heartbeatNetFailuresBeforeReset = 2
 
 // ClientString formats an ARP-Client value for this OS and architecture.
 func ClientString(name, version string) string {
@@ -97,6 +113,10 @@ type Client struct {
 	onUnauth   func(error)
 	outboxB    Backoff
 	replayMax  time.Duration
+	dlIdle     time.Duration
+
+	// hbNetFailures counts consecutive network-level Heartbeat failures.
+	hbNetFailures atomic.Int32
 
 	mu    sync.RWMutex
 	token string
@@ -135,12 +155,18 @@ func New(opts Options) (*Client, error) {
 		onUnauth:   opts.OnUnauthorized,
 		token:      opts.Token,
 		replayMax:  opts.ReplayMaxBackoff,
+		dlIdle:     opts.DownloadIdleTimeout,
 	}
 	if c.clientName == "" {
 		c.clientName = ClientString("agentd", "dev")
 	}
 	if c.hc == nil {
-		c.hc = &http.Client{Timeout: 60 * time.Second}
+		// A private transport: CloseIdleConnections must not affect the
+		// rest of the process.
+		c.hc = &http.Client{Timeout: 60 * time.Second, Transport: http.DefaultTransport.(*http.Transport).Clone()}
+	}
+	if c.dlIdle <= 0 {
+		c.dlIdle = 60 * time.Second
 	}
 	if c.now == nil {
 		c.now = time.Now
@@ -197,7 +223,7 @@ func hasCap(caps []string, c string) bool {
 // Absent means unsupported (README §10).
 func HasCapability(caps []string, c string) bool { return hasCap(caps, c) }
 
-// SetToken replaces the device token (after pairing or rotation).
+// SetToken replaces the device token (e.g. after a new pairing).
 func (c *Client) SetToken(token string) {
 	c.mu.Lock()
 	c.token = token
@@ -296,8 +322,15 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, in, out
 		return nil
 	}
 
+	return c.responseError(op, resp)
+}
+
+// responseError decodes a non-2xx response and calls OnUnauthorized when it
+// is a real ARP 401 (token_invalid/token_expired), not a bare 401 from a
+// proxy.
+func (c *Client) responseError(op string, resp *http.Response) *Error {
 	e := c.decodeError(op, resp)
-	if e.StatusCode == http.StatusUnauthorized && c.onUnauth != nil {
+	if c.onUnauth != nil && KindOf(e) == KindUnauthorized {
 		c.onUnauth(e)
 	}
 	return e
@@ -363,17 +396,21 @@ func (c *Client) PairExchange(ctx context.Context, req arp.PairExchangeRequest) 
 	return out, nil
 }
 
-// RenewToken asks the server to extend the device token. If the server
-// rotated it (Value set), the client switches to the new value; the caller
-// must persist it. The daemon does not interpret ExpiresAt (README §4.3).
+// RenewToken asks the server to extend the device token. ARP v1 forbids
+// rotation on renew: the server only extends expires_at (README §4.3). If a
+// response nevertheless carries a different token value, the client keeps
+// the old token (switching could lock the daemon out if the new value were
+// lost), logs a warning and clears Value in the returned struct, so the
+// caller never persists it. The daemon does not interpret ExpiresAt.
 func (c *Client) RenewToken(ctx context.Context) (arp.DeviceToken, error) {
 	var out arp.DeviceToken
 	if err := c.do(ctx, http.MethodPost, arp.PathTokensRenew, true, nil, &out); err != nil {
 		return out, err
 	}
-	if out.Value != "" {
-		c.SetToken(out.Value)
+	if out.Value != "" && out.Value != c.Token() {
+		c.log.Warn("token renew returned a different token; ignoring it and keeping the current one (ARP v1 does not rotate on renew)")
 	}
+	out.Value = ""
 	return out, nil
 }
 
@@ -398,10 +435,36 @@ func (c *Client) Register(ctx context.Context, req arp.RegisterRequest) (arp.Reg
 
 // Heartbeat reports liveness and returns commands. Unknown command types
 // are passed through; callers MUST ignore them.
+//
+// After heartbeatNetFailuresBeforeReset consecutive network-level failures
+// (no HTTP response at all) the idle keep-alive connections of the HTTP
+// client are closed: after a laptop sleep or a network change a dead pooled
+// socket could otherwise delay recovery.
 func (c *Client) Heartbeat(ctx context.Context, req arp.HeartbeatRequest) (arp.HeartbeatResponse, error) {
 	var out arp.HeartbeatResponse
 	err := c.do(ctx, http.MethodPost, arp.PathHeartbeat(c.daemonID), true, req, &out)
+	c.noteHeartbeat(ctx, err)
 	return out, err
+}
+
+// noteHeartbeat counts network-level heartbeat failures. A request cut by
+// the caller's deadline counts (a dead pooled socket usually hangs rather
+// than failing fast); an explicit cancellation does not.
+func (c *Client) noteHeartbeat(ctx context.Context, err error) {
+	var e *Error
+	switch {
+	case err == nil, errors.As(err, &e) && e.StatusCode != 0:
+		// Any HTTP answer proves the path to the server works.
+		c.hbNetFailures.Store(0)
+		return
+	case e == nil || errors.Is(ctx.Err(), context.Canceled):
+		return
+	}
+	if c.hbNetFailures.Add(1) >= heartbeatNetFailuresBeforeReset {
+		c.hbNetFailures.Store(0)
+		c.log.Debug("heartbeat: repeated network failures, closing idle connections", "err", err)
+		c.hc.CloseIdleConnections()
+	}
 }
 
 // Deregister marks the daemon's runtimes offline (graceful shutdown).
@@ -442,8 +505,10 @@ func (c *Client) Start(ctx context.Context, runID string, req arp.StartRequest) 
 	return c.do(ctx, http.MethodPost, arp.PathStart(runID), true, req, nil)
 }
 
-// Status is the cancellation poll. IsNotFound(err) → stop the agent at once,
-// without cancel-ack. Network errors and 5xx MUST NOT stop the agent.
+// Status is the cancellation poll. Use PollActionOf to decide what to do
+// with the answer: a terminal status or a 404 not_found stop the agent at
+// once without cancel-ack; network errors, 5xx and a bare 404 MUST NOT stop
+// the agent.
 func (c *Client) Status(ctx context.Context, runID string) (arp.StatusResponse, error) {
 	var out arp.StatusResponse
 	err := c.do(ctx, http.MethodGet, arp.PathStatus(runID), true, nil, &out)

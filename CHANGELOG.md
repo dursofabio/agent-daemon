@@ -43,6 +43,26 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
   - Retry interni sul download delle skill; se gli errori transitori persistono la run fallisce con `asset_unavailable`.
 - `drivers`: `RunSpec.MCPConfigFile`; il driver Claude passa a `--mcp-config` il path del file invece del JSON, così il token non finisce in argv.
 
+- `client`: `FetchSkill` per scaricare le skill senza timeout totale, con watchdog d'inattività; `PollActionOf` per decidere dal poll di stato; esito `OutcomeSuperseded`.
+
+### Corretto
+- Driver Claude:
+  - le regole `allow` nei settings dell'utente o del repo non scavalcano più l'hook dei permessi: il CLI parte senza setting source e il brief gli viene passato esplicitamente;
+  - il timer di inattività non scatta più mentre la policy decide un permesso, né dopo il frame finale;
+  - i tool in background sono forzati in primo piano, e se partono comunque la run fallisce invece di chiudersi con una risposta prematura;
+  - il rifiuto di un sotto-agente non avvelena più la sessione principale; gli errori 400 sulla storia della conversazione sì;
+  - le variabili del daemon non arrivano più all'agente;
+  - uso dei token attribuito per modello.
+- Client:
+  - un 404 o un 401 senza problem document (proxy, deploy) è transitorio e non ferma più l'agente;
+  - uno stato terminale al poll ferma l'agente;
+  - un esito scavalcato dal server non viene più contato come consegnato;
+  - l'outbox adotta i file temporanei rimasti da un crash invece di cancellarli;
+  - il device token non cambia più al rinnovo;
+  - le connessioni HTTP morte vengono chiuse dopo due heartbeat falliti;
+  - la redazione copre altri formati di token.
+- Workspace: un branch riscritto sotto la baseline non viene più consegnato come lavoro; una worktree cancellata a mano non blocca più il branch che prosegue.
+
 ### Modificato
 - ARP (bozza 0.2, OpenAPI `1.0.0-draft.2`) e documentazione resi agnostici rispetto al server: nessun framework, database o servizio realtime imposto. Il lato server è descritto come insieme di requisiti (claim atomico, sweeper, idempotenza).
 - ARP, chiarimenti emersi dall'implementazione:
@@ -56,6 +76,19 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
   - keepalive WebSocket che conta anche ping e pong;
   - branch che prosegue anche con sessione avvelenata.
   - nuovo motivo di fallimento ritentabile `asset_unavailable`, per skill non scaricabili a causa di errori transitori.
+- ARP bozza 0.3 (OpenAPI `1.0.0-draft.3`):
+  - 404 e 401 sono distruttivi solo con il problem document giusto;
+  - uno stato terminale al poll ferma l'agente;
+  - il device token non ruota;
+  - un `daemon_id` appartiene a un solo utente;
+  - un solo processo per profilo;
+  - comandi dell'heartbeat ripetuti finché valgono, con `stop_run` documentato;
+  - `deregister` documentato;
+  - sveglia quando una run finita sblocca lavoro;
+  - claim non consegnati rimessi subito in coda;
+  - run dimenticate chiuse dal server;
+  - lease di preparazione che esenta dal `dispatch_timeout`, con il nuovo limite `prepare_max_s` imposto dal daemon.
+- Documento di architettura: lezioni 29–46 dal lavoro sul protocollo, sul driver Claude e sul workspace.
 
 ### Rimosso
 - ARP: la precedente capability di sveglia, legata a un protocollo realtime esterno, insieme a `wake.none` e all'endpoint `POST /wake/auth`. Senza capability `wake.*` il daemon usa solo il polling.

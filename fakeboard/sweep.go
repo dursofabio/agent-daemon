@@ -50,8 +50,16 @@ func (s *Server) failLocked(r *run, reason arp.FailureReason, msg string, poison
 	r.FailureReason = reason
 	r.Message = msg
 	r.SessionPoisoned = r.SessionPoisoned || poisoned || poisons(reason)
-	s.finishLocked(r, arp.StatusFailed)
+	s.finishLocked(r, arp.StatusFailed, n)
 	s.retryLocked(r, n)
+}
+
+// serverFailLocked is failLocked for a failure decided by the server
+// (sweeper, recover-orphans, forgotten run). It also invalidates the
+// dispatch token for non-terminal calls (README §6.4).
+func (s *Server) serverFailLocked(r *run, reason arp.FailureReason, msg string, n *notifier) {
+	r.tokenRevoked = true
+	s.failLocked(r, reason, msg, false, n)
 }
 
 // retryLocked creates the retry of a failed run (README §5): a new run with
@@ -138,6 +146,7 @@ func (s *Server) promoteLocked(now time.Time, n *notifier) {
 }
 
 // Sweep runs one sweeper pass at Now() (README §11 "Sweeper"):
+//   - dispatched with a live prepare lease → untouched (lesson 34);
 //   - dispatched with a live runtime for dispatch_timeout_s → failed(dispatch_timeout);
 //   - dispatched without start or lease renewal for redelivery_after_s → queued,
 //     with the dispatch token and the run token revoked (README §6.3);
@@ -159,19 +168,23 @@ func (s *Server) Sweep() {
 		rt := s.runtimes[r.RuntimeID]
 		alive := rt != nil && s.aliveLocked(rt, now)
 		if !alive && rt != nil && !rt.lastSeen.IsZero() && now.Sub(rt.lastSeen) >= sec(s.cfg.ReconnectGraceS) {
-			s.failLocked(r, arp.FailRuntimeOffline, "runtime offline beyond reconnect_grace_s", false, &n)
+			s.serverFailLocked(r, arp.FailRuntimeOffline, "runtime offline beyond reconnect_grace_s", &n)
 			continue
 		}
 		switch r.Status {
 		case arp.StatusDispatched:
-			if alive && now.Sub(r.dispatchedAt) >= sec(s.cfg.DispatchTimeoutS) {
-				s.failLocked(r, arp.FailDispatchTimeout, "run not started within dispatch_timeout_s", false, &n)
-			} else if now.Sub(r.lastContact) >= sec(s.cfg.RedeliveryAfterS) {
+			switch {
+			case now.Before(r.leaseExp):
+				// A live prepare lease exempts from dispatch_timeout: the
+				// daemon enforces prepare_max_s itself (README §6.4).
+			case alive && now.Sub(r.dispatchedAt) >= sec(s.cfg.DispatchTimeoutS):
+				s.serverFailLocked(r, arp.FailDispatchTimeout, "run not started within dispatch_timeout_s", &n)
+			case now.Sub(r.lastContact) >= sec(s.cfg.RedeliveryAfterS):
 				s.redeliverLocked(r, &n)
 			}
 		case arp.StatusRunning:
 			if r.CancelRequested && now.Sub(r.cancelAt) >= sec(s.cfg.CancelAckTimeoutS) {
-				s.finishLocked(r, arp.StatusCancelled)
+				s.finishLocked(r, arp.StatusCancelled, &n)
 			}
 		}
 	}
@@ -187,6 +200,7 @@ func (s *Server) redeliverLocked(r *run, n *notifier) {
 	r.Status = arp.StatusQueued
 	r.DispatchToken = ""
 	r.RunToken = ""
+	r.leaseExp = time.Time{}
 	s.dropRunTokenLocked(r)
 	s.log.Debug("run redelivered", "run", r.ID)
 	n.queued(s, r)

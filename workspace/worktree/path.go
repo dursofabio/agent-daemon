@@ -34,12 +34,27 @@ func underUsr(p string) bool {
 		!strings.HasPrefix(p, "/usr/local/")
 }
 
-// canon resolves symlinks when the path exists, and cleans it otherwise.
+// canon resolves symlinks when the path exists. For a missing path it
+// resolves the nearest existing ancestor and appends the rest, so a deleted
+// worktree still compares equal to its canonical target (/var is
+// /private/var on macOS).
 func canon(p string) string {
+	p = filepath.Clean(p)
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return r
 	}
-	return filepath.Clean(p)
+	dir, tail := p, ""
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return p
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(r, tail)
+		}
+	}
 }
 
 func within(p, dir string) bool {

@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -266,19 +268,28 @@ func TestClaimUnregisteredDaemon(t *testing.T) {
 
 // ---- sweeper (README §11) ----
 
-func TestDispatchTimeoutWithLeaseRenewals(t *testing.T) {
+// Lesson 34 (README §6.4, §11): a live prepare lease exempts the run from
+// dispatch_timeout; once the lease lapses, a run dispatched for longer than
+// dispatch_timeout_s fails, and its old token is fenced for non-terminal
+// calls only.
+func TestLesson34LiveLeaseExemptsFromDispatchTimeout(t *testing.T) {
 	e, agentID, rtID := setup(t)
 	id := e.srv.Enqueue(fakeboard.RunSpec{AgentID: agentID, Subject: subject("s1")})
 	a := e.claim(1)[0]
-	for range 20 { // 300 s of lease renewals every 15 s, runtime alive
+	lease := arp.FencedRequest{DispatchToken: a.Run.DispatchToken}
+	for range 80 { // 20 minutes of renewals every 15 s, runtime alive
+		e.must(200, "POST", arp.PathPrepareLease(id), e.token, lease, nil)
 		e.clk.Advance(15 * time.Second)
 		e.heartbeat([]string{rtID}, id)
-		if e.state(id).Status != arp.StatusDispatched {
-			break
-		}
-		e.must(200, "POST", arp.PathPrepareLease(id), e.token, arp.FencedRequest{DispatchToken: a.Run.DispatchToken}, nil)
 		e.srv.Sweep()
+		if st := e.state(id); st.Status != arp.StatusDispatched {
+			t.Fatalf("run with a live lease left dispatched: %+v", st)
+		}
 	}
+	// The daemon stops renewing (hung preparation): the lease lapses after
+	// prepare_lease_s and dispatch_timeout applies at once.
+	e.clk.Advance(30 * time.Second)
+	e.heartbeat([]string{rtID}, id)
 	e.srv.Sweep()
 	st := e.state(id)
 	if st.Status != arp.StatusFailed || st.FailureReason != arp.FailDispatchTimeout {
@@ -286,6 +297,72 @@ func TestDispatchTimeoutWithLeaseRenewals(t *testing.T) {
 	}
 	if runs := e.srv.Runs(); len(runs) != 2 || runs[1].Status != arp.StatusQueued || runs[1].Attempt != 2 {
 		t.Fatalf("retry: %+v", runs)
+	}
+	e.fails(409, arp.CodeStaleDispatch, "POST", arp.PathPrepareLease(id), e.token, lease)
+	e.fails(409, arp.CodeStaleDispatch, "POST", arp.PathStart(id), e.token,
+		arp.StartRequest{DispatchToken: a.Run.DispatchToken, RuntimeID: rtID})
+	var ts arp.TerminalState
+	e.must(200, "POST", arp.PathFail(id), e.token, arp.FailRequest{
+		DispatchToken: a.Run.DispatchToken, FailureReason: arp.FailWorkspaceError, Message: "prepare_max_s exceeded",
+	}, &ts)
+	if !ts.AlreadyTerminal || ts.Status != arp.StatusFailed {
+		t.Fatalf("fail after dispatch_timeout: %+v", ts)
+	}
+}
+
+// Without any lease renewal, a lost claim is redelivered after
+// redelivery_after_s, well before dispatch_timeout_s (README §6.3).
+func TestDispatchedWithoutLeaseIsRedelivered(t *testing.T) {
+	e, agentID, rtID := setup(t)
+	id := e.srv.Enqueue(fakeboard.RunSpec{AgentID: agentID, Subject: subject("s1")})
+	e.claim(1)
+	e.clk.Advance(90 * time.Second)
+	e.heartbeat([]string{rtID})
+	e.srv.Sweep()
+	if st := e.state(id); st.Status != arp.StatusQueued || st.DispatchToken != "" {
+		t.Fatalf("not redelivered: %+v", st)
+	}
+}
+
+// README §6.4: a failure decided by the server invalidates the dispatch
+// token for non-terminal calls (409 stale_dispatch), while complete, fail
+// and cancel-ack get 200 already_terminal (superseded report).
+func TestServerFailFencesNonTerminalCalls(t *testing.T) {
+	e, agentID, rtID := setup(t)
+	// A failure reported by the daemon itself keeps the token valid for
+	// late events within late_event_grace_s.
+	b := running(e, agentID, rtID, "s2")
+	e.must(200, "POST", arp.PathFail(b.Run.ID), e.token,
+		arp.FailRequest{DispatchToken: b.Run.DispatchToken, FailureReason: arp.FailAgentError, Message: "x"}, nil)
+	e.must(200, "POST", arp.PathEvents(b.Run.ID), e.token,
+		arp.EventsRequest{DispatchToken: b.Run.DispatchToken, Events: []arp.Event{{Seq: 1, Type: arp.EventTurnEnd}}}, nil)
+
+	a := running(e, agentID, rtID, "s1")
+	tok := a.Run.DispatchToken
+	var rec arp.RecoverOrphansResponse
+	e.must(200, "POST", arp.PathRecoverOrphans(e.daemonID), e.token, arp.RecoverOrphansRequest{}, &rec)
+	if len(rec.RecoveredRunIDs) != 1 {
+		t.Fatalf("recover: %+v", rec)
+	}
+	e.fails(409, arp.CodeStaleDispatch, "POST", arp.PathEvents(a.Run.ID), e.token,
+		arp.EventsRequest{DispatchToken: tok, Events: []arp.Event{{Seq: 1, Type: arp.EventText}}})
+	e.fails(409, arp.CodeStaleDispatch, "PUT", arp.PathUsage(a.Run.ID), e.token,
+		arp.UsageRequest{DispatchToken: tok, Usage: []arp.Usage{{Provider: "claude", Model: "m"}}})
+	e.fails(409, arp.CodeStaleDispatch, "PUT", arp.PathSession(a.Run.ID), e.token,
+		arp.SessionRequest{DispatchToken: tok, SessionID: "s"})
+	for _, call := range []struct {
+		path string
+		body any
+	}{
+		{arp.PathComplete(a.Run.ID), arp.CompleteRequest{DispatchToken: tok}},
+		{arp.PathFail(a.Run.ID), arp.FailRequest{DispatchToken: tok, FailureReason: arp.FailAgentError, Message: "x"}},
+		{arp.PathCancelAck(a.Run.ID), arp.CancelAckRequest{DispatchToken: tok}},
+	} {
+		var ts arp.TerminalState
+		e.must(200, "POST", call.path, e.token, call.body, &ts)
+		if !ts.AlreadyTerminal || ts.Status != arp.StatusFailed {
+			t.Fatalf("%s: %+v", call.path, ts)
+		}
 	}
 }
 
@@ -324,9 +401,8 @@ func TestRuntimeOfflineGraceAndDeferredRetry(t *testing.T) {
 	if len(runs) != 2 || runs[1].Status != arp.StatusDeferred {
 		t.Fatalf("retry must be deferred: %+v", runs)
 	}
-	// Late events after the grace window are rejected.
-	e.clk.Advance(61 * time.Second)
-	e.fails(409, arp.CodeInvalidTransition, "POST", arp.PathEvents(a.Run.ID), e.token,
+	// The server failed the run: its token is fenced for events (README §6.4).
+	e.fails(409, arp.CodeStaleDispatch, "POST", arp.PathEvents(a.Run.ID), e.token,
 		arp.EventsRequest{DispatchToken: a.Run.DispatchToken, Events: []arp.Event{{Seq: 1, Type: arp.EventText}}})
 
 	// The runtime comes back: the heartbeat promotes the retry.
@@ -509,21 +585,131 @@ func TestSessionPin(t *testing.T) {
 
 // ---- heartbeat (README §6.2) ----
 
-func TestHeartbeatCommands(t *testing.T) {
+// Lesson 32 (README §6.2): commands are level-triggered. They are repeated
+// in every heartbeat response, so a lost response loses nothing, and stop
+// only when their condition clears.
+func TestLesson32HeartbeatCommandsRepeatedUntilCleared(t *testing.T) {
 	e, _, rtID := setup(t)
-	e.srv.QueueCommand(e.daemonID, arp.Command{Type: arp.CmdUpdateAvailable, Version: "1.2.3", URL: "https://example.com/u", Signature: "sig"})
-	hb := e.heartbeat([]string{rtID}, "unknown-run")
-	if len(hb.Commands) != 1 || hb.Commands[0].Version != "1.2.3" {
-		t.Fatalf("commands: %+v", hb.Commands)
+	update := arp.Command{Type: arp.CmdUpdateAvailable, Version: "1.2.3", URL: "https://example.com/u", Signature: "sig"}
+	future := arp.Command{Type: "future_command"}
+	e.srv.QueueCommand(e.daemonID, arp.Command{Type: arp.CmdRefreshRuntimes})
+	e.srv.QueueCommand(e.daemonID, update)
+	e.srv.QueueCommand(e.daemonID, update) // duplicate: no-op
+	e.srv.QueueCommand(e.daemonID, future)
+	types := func(hb arp.HeartbeatResponse) string {
+		var out []string
+		for _, c := range hb.Commands {
+			out = append(out, c.Type)
+		}
+		return strings.Join(out, ",")
 	}
+	hb := e.heartbeat([]string{rtID}, "unknown-run")
 	if len(hb.ServerCapabilities) != 3 || hb.ServerTime.IsZero() {
 		t.Fatalf("heartbeat: %+v", hb)
 	}
+	all := "refresh_runtimes,update_available,future_command"
+	if got := types(hb); got != all || hb.Commands[1] != update {
+		t.Fatalf("commands: %+v", hb.Commands)
+	}
+	// The response above is "lost": the next heartbeat repeats everything.
+	if got := types(e.heartbeat([]string{rtID})); got != all {
+		t.Fatalf("after a lost response: %s", got)
+	}
+	// register satisfies refresh_runtimes.
+	e.register()
+	if got := types(e.heartbeat([]string{rtID})); got != "update_available,future_command" {
+		t.Fatalf("after register: %s", got)
+	}
+	// The daemon reports the new version in ARP-Client.
+	req := newRawRequest(t, e, "POST", arp.PathHeartbeat(e.daemonID), `{"runtimes":[],"active_run_ids":[]}`)
+	req.Header.Set(arp.HeaderClient, "agentd-test/1.2.3 (darwin; arm64)")
+	if st := doRaw(t, req); st != 200 {
+		t.Fatalf("heartbeat: %d", st)
+	}
+	if got := types(e.heartbeat([]string{rtID})); got != "future_command" {
+		t.Fatalf("after update: %s", got)
+	}
+	e.srv.WithdrawCommand(e.daemonID, future)
 	if hb := e.heartbeat([]string{rtID}); len(hb.Commands) != 0 {
-		t.Fatal("commands delivered twice")
+		t.Fatalf("after withdraw: %+v", hb.Commands)
 	}
 	e.fails(403, arp.CodeRuntimeNotOwned, "POST", arp.PathHeartbeat(e.daemonID), e.token,
 		arp.HeartbeatRequest{Runtimes: []arp.HeartbeatRuntime{{ID: "foreign", Status: arp.RuntimeAvailable}}})
+}
+
+// README §6.2: stop_run is repeated while the daemon lists a terminal run,
+// and stops when it no longer does.
+func TestStopRunRepeatedWhileListed(t *testing.T) {
+	e, agentID, rtID := setup(t)
+	a := running(e, agentID, rtID, "s1")
+	e.srv.RequestCancel(a.Run.ID)
+	e.clk.Advance(121 * time.Second)
+	e.heartbeat([]string{rtID}, a.Run.ID)
+	e.srv.Sweep()
+	for range 2 {
+		hb := e.heartbeat([]string{rtID}, a.Run.ID)
+		if len(hb.Commands) != 1 || hb.Commands[0].Type != arp.CmdStopRun || hb.Commands[0].RunID != a.Run.ID {
+			t.Fatalf("stop_run: %+v", hb.Commands)
+		}
+	}
+	if hb := e.heartbeat([]string{rtID}); len(hb.Commands) != 0 {
+		t.Fatalf("stop_run after the run left active_run_ids: %+v", hb.Commands)
+	}
+}
+
+// Lesson 33 (README §6.2): a running run missing from active_run_ids in 2
+// consecutive heartbeats after its start is failed (runtime_recovery) and
+// retried. One miss is tolerated; dispatched runs are left to redelivery.
+func TestLesson33ForgottenRunningRunFails(t *testing.T) {
+	e, agentID, rtID := setup(t)
+	a := running(e, agentID, rtID, "s1")
+	e.srv.Enqueue(fakeboard.RunSpec{AgentID: agentID, Subject: subject("s2")})
+
+	e.heartbeat([]string{rtID})           // miss 1
+	e.heartbeat([]string{rtID}, a.Run.ID) // listed: reset
+	e.heartbeat([]string{rtID})           // miss 1 again
+	if st := e.state(a.Run.ID); st.Status != arp.StatusRunning {
+		t.Fatalf("failed after non-consecutive misses: %+v", st)
+	}
+	e.heartbeat([]string{rtID}) // miss 2
+	st := e.state(a.Run.ID)
+	if st.Status != arp.StatusFailed || st.FailureReason != arp.FailRuntimeRecovery {
+		t.Fatalf("forgotten run: %+v", st)
+	}
+	runs := e.srv.Runs()
+	if last := runs[len(runs)-1]; last.ParentRunID != a.Run.ID || last.Status != arp.StatusQueued {
+		t.Fatalf("retry: %+v", last)
+	}
+	e.fails(409, arp.CodeStaleDispatch, "POST", arp.PathEvents(a.Run.ID), e.token,
+		arp.EventsRequest{DispatchToken: a.Run.DispatchToken, Events: []arp.Event{{Seq: 1, Type: arp.EventText}}})
+
+	// A dispatched run that is not listed is not touched by this rule.
+	d := e.claim(1)
+	if len(d) != 1 {
+		t.Fatalf("claim: %+v", d)
+	}
+	e.heartbeat([]string{rtID})
+	e.heartbeat([]string{rtID})
+	e.heartbeat([]string{rtID})
+	if st := e.state(d[0].Run.ID); st.Status != arp.StatusDispatched {
+		t.Fatalf("dispatched run: %+v", st)
+	}
+}
+
+// README §6.2: a forgotten run with cancel_requested is cancelled, never
+// retried.
+func TestForgottenCancelledRunIsNotRetried(t *testing.T) {
+	e, agentID, rtID := setup(t)
+	a := running(e, agentID, rtID, "s1")
+	e.srv.RequestCancel(a.Run.ID)
+	e.heartbeat([]string{rtID})
+	e.heartbeat([]string{rtID})
+	if st := e.state(a.Run.ID); st.Status != arp.StatusCancelled {
+		t.Fatalf("state: %+v", st)
+	}
+	if runs := e.srv.Runs(); len(runs) != 1 {
+		t.Fatalf("retry of a cancelled run: %+v", runs)
+	}
 }
 
 func TestRegisterUpsertAndConfig(t *testing.T) {
@@ -612,12 +798,14 @@ func TestTokenRenew(t *testing.T) {
 	e := newEnv(t)
 	var dt arp.DeviceToken
 	e.must(200, "POST", arp.PathTokensRenew, e.token, nil, &dt)
+	// README §4.3: v1 never rotates; renew never returns a token value.
 	if dt.Value != "" || !dt.ExpiresAt.Equal(e.clk.Now().Add(90*24*time.Hour)) {
 		t.Fatalf("renew far from expiry: %+v", dt)
 	}
 	e.clk.Advance(84 * 24 * time.Hour)
+	dt = arp.DeviceToken{}
 	e.must(200, "POST", arp.PathTokensRenew, e.token, nil, &dt)
-	if !dt.ExpiresAt.Equal(e.clk.Now().Add(90 * 24 * time.Hour)) {
+	if dt.Value != "" || !dt.ExpiresAt.Equal(e.clk.Now().Add(90*24*time.Hour)) {
 		t.Fatalf("not extended: %+v", dt)
 	}
 }
@@ -654,6 +842,43 @@ func TestPairExchange(t *testing.T) {
 	e.must(200, "POST", arp.PathPairExchange, "", req, nil)
 }
 
+// README §4.1: a daemon_id belongs to exactly one user; the same user may
+// pair it again.
+func TestPairDaemonIDOfAnotherUser(t *testing.T) {
+	e := newEnv(t) // e.daemonID belongs to fakeboard.DefaultUser
+	verifier := strings.Repeat("v", 43)
+	req := arp.PairExchangeRequest{CodeVerifier: verifier, DaemonID: e.daemonID, DeviceName: "mac"}
+
+	req.Code = e.srv.NewPairingCodeFor("other-user", "")
+	e.fails(403, arp.CodeForbidden, "POST", arp.PathPairExchange, "", req)
+
+	req.Code = e.srv.NewPairingCode()
+	var dt arp.DeviceToken
+	e.must(200, "POST", arp.PathPairExchange, "", req, &dt)
+	if dt.Value == "" {
+		t.Fatal("re-pairing by the same user must issue a token")
+	}
+
+	// A fresh daemon_id can be paired by anyone, then it is theirs.
+	req.DaemonID = "0193a000-0000-7000-8000-00000000000a"
+	req.Code = e.srv.NewPairingCodeFor("other-user", "")
+	e.must(200, "POST", arp.PathPairExchange, "", req, nil)
+	req.Code = e.srv.NewPairingCode()
+	e.fails(403, arp.CodeForbidden, "POST", arp.PathPairExchange, "", req)
+}
+
+// README §3: every error, including unknown routes and methods, is a problem
+// document (env.call fails the test otherwise).
+func TestUnknownRoutesAnswerProblemDocuments(t *testing.T) {
+	e := newEnv(t)
+	e.fails(404, arp.CodeNotFound, "GET", arp.BasePath+"/nope", e.token, nil)
+	e.fails(404, arp.CodeNotFound, "GET", "/elsewhere", "", nil)
+	st, _ := e.call("GET", arp.PathComplete("r1"), e.token, nil, nil)
+	if st < 400 {
+		t.Fatalf("wrong method: %d", st)
+	}
+}
+
 func TestSkillNotFound(t *testing.T) {
 	e := newEnv(t)
 	e.fails(404, arp.CodeNotFound, "GET", arp.PathSkill(strings.Repeat("a", 64)), e.token, nil)
@@ -669,4 +894,18 @@ func TestFaultInjection(t *testing.T) {
 	e.fails(409, arp.CodeStaleDispatch, "POST", arp.PathComplete(a.Run.ID), e.token, req)
 	e.fails(409, arp.CodeStaleDispatch, "POST", arp.PathComplete(a.Run.ID), e.token, req)
 	e.must(200, "POST", arp.PathComplete(a.Run.ID), e.token, req, nil)
+
+	// A bare answer from an intermediary: no problem document.
+	e.srv.FailNextRaw("GET", arp.PathStatus(a.Run.ID), 404, "text/html", "<h1>Not Found</h1>", 1)
+	hr := newRawRequest(t, e, "GET", arp.PathStatus(a.Run.ID), "")
+	resp, err := http.DefaultClient.Do(hr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 404 || resp.Header.Get("Content-Type") != "text/html" || string(body) != "<h1>Not Found</h1>" {
+		t.Fatalf("raw fault: %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	}
+	e.must(200, "GET", arp.PathStatus(a.Run.ID), e.token, nil, nil)
 }

@@ -521,3 +521,441 @@ func TestMCPConfigFileIsPassedByPath(t *testing.T) {
 		})
 	}
 }
+
+// synthLines copies a transcript, letting edit rewrite the whole frame list.
+func synthLines(t *testing.T, src string, edit func(frames []map[string]any) []map[string]any) string {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frames []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, m)
+	}
+	var out []string
+	for _, m := range edit(frames) {
+		nb, _ := json.Marshal(m)
+		out = append(out, string(nb))
+	}
+	p := filepath.Join(t.TempDir(), "synth.jsonl")
+	if err := os.WriteFile(p, []byte(strings.Join(out, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// insertBefore puts extra frames just before the first frame of type typ.
+func insertBefore(frames []map[string]any, typ string, extra ...map[string]any) []map[string]any {
+	for i, f := range frames {
+		if f["type"] == typ {
+			return append(append(slices.Clone(frames[:i]), extra...), frames[i:]...)
+		}
+	}
+	return append(frames, extra...)
+}
+
+func controlReplies(t *testing.T, f fakeRun) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, m := range f.stdin(t) {
+		if m["type"] == "control_response" {
+			out = append(out, m["response"].(map[string]any)["response"].(map[string]any))
+		}
+	}
+	return out
+}
+
+// A permission decision can take longer than the idle timeout (a human, a
+// slow server): the CLI prints nothing meanwhile, and that is not idleness.
+func TestIdleTimerPausedWhilePermissionPending(t *testing.T) {
+	slow := func(context.Context, drivers.PermissionRequest) drivers.PermissionDecision {
+		time.Sleep(700 * time.Millisecond)
+		return drivers.PermissionDecision{Allow: true}
+	}
+	s, _ := start(t, tTools, "", 0, drivers.RunSpec{OnPermission: slow,
+		Limits: drivers.Limits{IdleTimeout: 250 * time.Millisecond}}, &Driver{StopGrace: 300 * time.Millisecond})
+	_, r := drain(t, s)
+	if r.Status != drivers.StatusCompleted || r.Output != "FATTO" {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+// Once the reply is written the idle timer runs again: a CLI that then goes
+// silent still times out.
+func TestIdleTimerResumesAfterPermissionReply(t *testing.T) {
+	slow := func(context.Context, drivers.PermissionRequest) drivers.PermissionDecision {
+		time.Sleep(500 * time.Millisecond)
+		return drivers.PermissionDecision{Allow: true}
+	}
+	s, _ := start(t, tTools, "stall", 0, drivers.RunSpec{OnPermission: slow,
+		Limits: drivers.Limits{IdleTimeout: 250 * time.Millisecond}}, &Driver{StopGrace: 300 * time.Millisecond})
+	_, r := drain(t, s)
+	if r.Status != drivers.StatusTimeout || r.FailureReason != drivers.FailureAgentTimeout {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+func TestForceForeground(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"command":"make","run_in_background":true}`:  `{"command":"make","run_in_background":false}`,
+		`{"command":"make","run_in_background":false}`: `{"command":"make","run_in_background":false}`,
+		`{"command":"make"}`:                           `{"command":"make"}`, // no key added
+		`not json`:                                     `not json`,
+	} {
+		got := string(forceForeground(json.RawMessage(in)))
+		if got != want {
+			t.Errorf("forceForeground(%s) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+// Background tools are forced to the foreground before the policy sees the
+// input, and again after, even if the policy asks for the background.
+func TestPermissionForcesForeground(t *testing.T) {
+	p := synthLines(t, tTools, func(frames []map[string]any) []map[string]any {
+		for _, f := range frames {
+			if f["type"] == "control_request" {
+				f["request"].(map[string]any)["input"].(map[string]any)["run_in_background"] = true
+			}
+		}
+		return frames
+	})
+	var mu sync.Mutex
+	var seen []string
+	policy := func(_ context.Context, r drivers.PermissionRequest) drivers.PermissionDecision {
+		mu.Lock()
+		seen = append(seen, string(r.Input))
+		mu.Unlock()
+		// a policy that tries to put the tool back in the background
+		var m map[string]any
+		_ = json.Unmarshal(r.Input, &m)
+		m["run_in_background"] = true
+		b, _ := json.Marshal(m)
+		return drivers.PermissionDecision{Allow: true, UpdatedInput: b}
+	}
+	s, f := start(t, p, "", 0, drivers.RunSpec{OnPermission: policy}, nil)
+	_, r := drain(t, s)
+	if r.Status != drivers.StatusCompleted {
+		t.Fatalf("result %+v", r)
+	}
+	for _, in := range seen {
+		if !strings.Contains(in, `"run_in_background":false`) {
+			t.Errorf("policy saw %s", in)
+		}
+	}
+	replies := controlReplies(t, f)
+	if len(replies) != 2 {
+		t.Fatalf("replies %v", replies)
+	}
+	for _, rep := range replies {
+		if in := rep["updatedInput"].(map[string]any); in["run_in_background"] != false {
+			t.Errorf("reply input %v", in)
+		}
+	}
+}
+
+// A tool that went to the background anyway fails the run: the result frame
+// would carry a premature answer and the group is killed right after it.
+func TestBackgroundToolFailsRun(t *testing.T) {
+	cases := map[string]func(frames []map[string]any){
+		"bash backgroundTaskId": func(frames []map[string]any) {
+			for _, f := range frames {
+				if f["type"] == "user" {
+					f["tool_use_result"].(map[string]any)["backgroundTaskId"] = "b1"
+					return
+				}
+			}
+		},
+		"agent async_launched": func(frames []map[string]any) {
+			for _, f := range frames {
+				if f["type"] == "user" {
+					f["tool_use_result"] = map[string]any{"status": "async_launched", "agentId": "a1", "isAsync": true}
+					return
+				}
+			}
+		},
+		"subagent_stats": func(frames []map[string]any) {
+			for _, f := range frames {
+				if f["type"] == "result" {
+					f["subagent_stats"].(map[string]any)["started_in_background"] = 1
+				}
+			}
+		},
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := synthLines(t, tTools, func(frames []map[string]any) []map[string]any { edit(frames); return frames })
+			var mu sync.Mutex
+			var seen []drivers.PermissionRequest
+			s, _ := start(t, p, "", 0, drivers.RunSpec{OnPermission: allowAll(&mu, &seen)}, nil)
+			_, r := drain(t, s)
+			if r.Status != drivers.StatusFailed || r.FailureReason != drivers.FailureAgentError ||
+				r.Output != "" || !strings.Contains(r.Error, "background") || r.SessionPoisoned {
+				t.Fatalf("result %+v", r)
+			}
+		})
+	}
+}
+
+// Several result frames: the first decides status and output, usage is the
+// sum of model_usage_since_last_result over all of them.
+func TestFirstResultDecidesAndUsageSums(t *testing.T) {
+	p := synthLines(t, tPlain, func(frames []map[string]any) []map[string]any {
+		var first map[string]any
+		for _, f := range frames {
+			if f["type"] == "result" {
+				first = f
+			}
+		}
+		b, _ := json.Marshal(first)
+		var second map[string]any
+		_ = json.Unmarshal(b, &second)
+		second["result_index"] = 1
+		second["is_error"] = true
+		second["subtype"] = "error_during_execution"
+		second["result"] = "risultato tardivo"
+		second["model_usage_since_last_result"] = map[string]any{
+			"claude-haiku-5-5": map[string]any{"inputTokens": 1, "outputTokens": 10, "cacheReadInputTokens": 100, "cacheCreationInputTokens": 0},
+		}
+		return append(frames, second)
+	})
+	s, _ := start(t, p, "", 0, drivers.RunSpec{}, nil)
+	evs, r := drain(t, s)
+	if r.Status != drivers.StatusCompleted || r.Output != "OK" {
+		t.Fatalf("result %+v", r)
+	}
+	want := drivers.TokenUsage{Input: 3, Output: 14, CacheRead: 12430, CacheWrite: 13969}
+	if r.Usage["claude-haiku-5-5"] != want || len(r.Usage) != 1 {
+		t.Fatalf("usage %+v", r.Usage)
+	}
+	if ends := kinds(evs, drivers.EventTurnEnd); len(ends) != 2 {
+		t.Fatalf("turn ends %+v", ends)
+	}
+}
+
+// model_usage_since_last_result is per model: a run that used two models
+// reports both, not everything under the init model. Without the field the
+// driver falls back to result.usage; an empty {} means nothing was counted.
+func TestUsagePerModel(t *testing.T) {
+	cases := []struct {
+		name string
+		edit func(m map[string]any)
+		want drivers.Usage
+	}{
+		{"two models", func(m map[string]any) {
+			m["model_usage_since_last_result"] = map[string]any{
+				"claude-haiku-5-5":  map[string]any{"inputTokens": 2, "outputTokens": 4, "cacheReadInputTokens": 5, "cacheCreationInputTokens": 6},
+				"claude-sonnet-5-5": map[string]any{"inputTokens": 7, "outputTokens": 8, "cacheReadInputTokens": 9, "cacheCreationInputTokens": 10},
+			}
+		}, drivers.Usage{
+			"claude-haiku-5-5":  {Input: 2, Output: 4, CacheRead: 5, CacheWrite: 6},
+			"claude-sonnet-5-5": {Input: 7, Output: 8, CacheRead: 9, CacheWrite: 10},
+		}},
+		{"absent falls back to usage", func(m map[string]any) { delete(m, "model_usage_since_last_result") },
+			drivers.Usage{"claude-haiku-5-5": {Input: 2, Output: 4, CacheRead: 12330, CacheWrite: 13969}}},
+		{"empty means nothing counted", func(m map[string]any) { m["model_usage_since_last_result"] = map[string]any{} },
+			drivers.Usage{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := start(t, synth(t, tPlain, tc.edit), "", 0, drivers.RunSpec{}, nil)
+			_, r := drain(t, s)
+			if r.Status != drivers.StatusCompleted || len(r.Usage) != len(tc.want) {
+				t.Fatalf("result %+v", r)
+			}
+			for k, v := range tc.want {
+				if r.Usage[k] != v {
+					t.Fatalf("usage %+v, want %+v", r.Usage, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Only the main thread decides a refusal: a subagent that refuses does not
+// refuse nor poison the session.
+func TestSubagentRefusalDoesNotPoison(t *testing.T) {
+	for _, tc := range []struct {
+		parent any
+		want   drivers.FailureReason
+		poison bool
+	}{
+		{"toolu_subagent", drivers.FailureAgentError, false},
+		{nil, drivers.FailureRefused, true},
+	} {
+		p := synthLines(t, tPlain, func(frames []map[string]any) []map[string]any {
+			for _, f := range frames {
+				if f["type"] == "result" {
+					f["is_error"] = true
+					f["subtype"] = "error_during_execution"
+				}
+			}
+			return insertBefore(frames, "result", map[string]any{
+				"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "claude-haiku-5-5",
+				"request_id": nil, "content": "", "parent_tool_use_id": tc.parent, "session_id": plainSessionID,
+			})
+		})
+		s, _ := start(t, p, "", 1, drivers.RunSpec{}, nil)
+		_, r := drain(t, s)
+		if r.FailureReason != tc.want || r.SessionPoisoned != tc.poison {
+			t.Errorf("parent %v: result %+v", tc.parent, r)
+		}
+	}
+}
+
+func TestHistoryPoisoned(t *testing.T) {
+	const imgErr = `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.1.image.source.base64: image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes"}}`
+	cases := []struct {
+		apiError string
+		text     string
+		want     bool
+	}{
+		{"tool_history_mismatch", "", true},
+		{"", imgErr, true},
+		{"", `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.4: ` +
+			"`tool_use` ids were found without `tool_result` blocks immediately after: toolu_01\"}}", true},
+		{"", "API Error: 400 orphaned tool_result in conversation history.", true},
+		{"", `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"invalid conversation history"}}`, true},
+		// the CLI already removed the media: the session is still usable
+		{"media_removed", imgErr, false},
+		// a bare invalid_request_error says nothing about the history
+		{"", `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"model: claude-x not found"}}`, false},
+		{"", `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}`, false},
+		// not a 400
+		{"", `API Error: 500 {"type":"error","error":{"type":"api_error","message":"image exceeds"}}`, false},
+		{"", "image exceeds 5 MB maximum", false},
+	}
+	for _, tc := range cases {
+		if got := historyPoisoned(tc.apiError, tc.text); got != tc.want {
+			t.Errorf("historyPoisoned(%q, %q) = %v, want %v", tc.apiError, tc.text, got, tc.want)
+		}
+	}
+}
+
+// An invalid history comes back on every resume: the session is poisoned.
+// The same text in a successful answer means nothing.
+func TestInvalidHistoryPoisonsSession(t *testing.T) {
+	bad := synth(t, tPlain, func(m map[string]any) {
+		m["is_error"] = true
+		m["subtype"] = "success"
+		m["api_error"] = "tool_history_mismatch"
+		m["result"] = "API Error: 400 duplicate tool_use ID in conversation history."
+	})
+	s, _ := start(t, bad, "", 1, drivers.RunSpec{}, nil)
+	_, r := drain(t, s)
+	if r.Status != drivers.StatusFailed || r.FailureReason != drivers.FailureAgentError || !r.SessionPoisoned || r.Output != "" {
+		t.Fatalf("result %+v", r)
+	}
+
+	ok := synth(t, tPlain, func(m map[string]any) {
+		m["result"] = "API Error: 400 orphaned tool_result in conversation history."
+	})
+	s, _ = start(t, ok, "", 0, drivers.RunSpec{}, nil)
+	_, r = drain(t, s)
+	if r.Status != drivers.StatusCompleted || r.SessionPoisoned {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+// The daemon's own variables never reach the agent, unless passed on purpose
+// through RunSpec.Env.
+func TestDaemonEnvIsNotInherited(t *testing.T) {
+	env := buildEnv([]string{
+		"PATH=/bin", "ARP_DEVICE_TOKEN=device-secret", "AGENTD_X=1", "ARP_RUN_TOKEN=stale",
+		"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=0",
+	}, map[string]string{"ARP_RUN_TOKEN": "run-token", "AGENTD_FAKE_MODE": "x", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"})
+	got := strings.Join(env, " ")
+	for _, keep := range []string{"PATH=/bin", "ARP_RUN_TOKEN=run-token", "AGENTD_FAKE_MODE=x", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1"} {
+		if !slices.Contains(env, keep) {
+			t.Errorf("missing %s in %s", keep, got)
+		}
+	}
+	for _, drop := range []string{"device-secret", "AGENTD_X", "stale", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=0"} {
+		if strings.Contains(got, drop) {
+			t.Errorf("leaked %s in %s", drop, got)
+		}
+	}
+}
+
+// End to end: a parent ARP_DEVICE_TOKEN / AGENTD_X never reaches the CLI.
+func TestDaemonEnvNeverReachesCLI(t *testing.T) {
+	t.Setenv("ARP_DEVICE_TOKEN", "device-secret")
+	t.Setenv("AGENTD_X", "1")
+	envLog := filepath.Join(t.TempDir(), "env")
+	s, _ := start(t, tPlain, "", 0, drivers.RunSpec{Env: map[string]string{"AGENTD_FAKE_ENV_LOG": envLog}}, nil)
+	if _, r := drain(t, s); r.Status != drivers.StatusCompleted {
+		t.Fatalf("result %+v", r)
+	}
+	b, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "device-secret") || strings.Contains(string(b), "AGENTD_X=") {
+		t.Fatalf("daemon env leaked to the CLI:\n%s", b)
+	}
+	if !strings.Contains(string(b), "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1") {
+		t.Fatal("background tasks not disabled")
+	}
+}
+
+// Settings files are not loaded: their allow-rules and hooks would approve
+// tools without asking the hook (verified with the real CLI, see
+// TestSmokeSettingsAllowRulesDoNotBypassHook).
+func TestNoSettingSourcesAreLoaded(t *testing.T) {
+	args, err := buildArgs(drivers.RunSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(args, "--setting-sources")
+	if i < 0 || i+1 >= len(args) || args[i+1] != "" {
+		t.Fatalf("--setting-sources \"\" missing: %q", args)
+	}
+	if slices.Contains(args, "--settings") {
+		t.Fatalf("--settings must not be passed: %q", args)
+	}
+}
+
+// The idle timer does not run after the result frame: a CLI slower than the
+// idle timeout to exit still completes (ExitGrace bounds the exit).
+func TestIdleTimeoutDoesNotFireAfterResult(t *testing.T) {
+	s, _ := start(t, tPlain, "linger", 0, drivers.RunSpec{Limits: drivers.Limits{IdleTimeout: 100 * time.Millisecond}},
+		&Driver{StopGrace: 300 * time.Millisecond, ExitGrace: 500 * time.Millisecond})
+	_, r := drain(t, s)
+	if r.Status != drivers.StatusCompleted || r.Output != "OK" {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+// With no setting source the CLI skips the workdir CLAUDE.md (verified with
+// the real CLI): the driver passes the brief file explicitly, only if it
+// exists, and does not let ExtraArgs pass another one.
+func TestBriefFileIsPassedExplicitly(t *testing.T) {
+	dir := t.TempDir()
+	args, err := buildArgs(drivers.RunSpec{Workdir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(args, "--append-system-prompt-file") {
+		t.Fatalf("no brief, yet the flag is passed: %q", args)
+	}
+	brief := filepath.Join(dir, "CLAUDE.md")
+	if err := os.WriteFile(brief, []byte("# brief\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, err = buildArgs(drivers.RunSpec{Workdir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(args, "--append-system-prompt-file")
+	if i < 0 || args[i+1] != brief {
+		t.Fatalf("brief not passed: %q", args)
+	}
+	if _, err := buildArgs(drivers.RunSpec{ExtraArgs: []string{"--append-system-prompt-file=/x"}}); err == nil {
+		t.Fatal("--append-system-prompt-file accepted in ExtraArgs")
+	}
+}

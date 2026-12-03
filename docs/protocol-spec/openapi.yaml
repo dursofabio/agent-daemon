@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agent Run Protocol (ARP)
-  version: 1.0.0-draft.2
+  version: 1.0.0-draft.3
   license:
     name: PolyForm Noncommercial License 1.0.0
     identifier: PolyForm-Noncommercial-1.0.0
@@ -9,6 +9,12 @@ info:
     Contract between a laptop daemon that drives AI coding-agent CLIs and an ARP server
     (any implementation, in any language). Normative rules live in README.md; this file
     defines shapes.
+
+    Errors are problem documents (RFC 9457) with a `code`. On a 404 or 401 the daemon takes
+    destructive actions (stop an agent, drop a report, ask for a new login, re-register) only
+    if the problem document carries `not_found` (404) or `token_invalid` / `token_expired`
+    (401); a 404 or 401 without one is transient. Servers MUST NOT answer 404 or 401 for internal or
+    storage errors (use 5xx).
 servers:
   - url: https://{host}/api/arp/v1
     variables:
@@ -33,6 +39,9 @@ paths:
       operationId: pairExchange
       tags: [pairing]
       summary: Exchange a one-time pairing code (loopback + PKCE) for a device token
+      description: |
+        A daemon_id belongs to exactly one user per server. Pairing a daemon_id already bound
+        to another user fails with 403 `forbidden`; pairing it again for the same user is allowed.
       security: []
       requestBody:
         required: true
@@ -53,21 +62,25 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/DeviceToken' }
         '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
 
   /tokens/renew:
     post:
       operationId: renewToken
       tags: [pairing]
       summary: Ask the server to extend the device token if close to expiry
+      description: |
+        v1 never rotates the device token: renewal only extends `expires_at` (when fewer than
+        7 days remain, to +90 days). The response never carries a token value.
       parameters:
         - $ref: '#/components/parameters/ArpClient'
         - $ref: '#/components/parameters/ArpCapabilities'
       responses:
         '200':
-          description: Current (possibly extended) token metadata; value returned only if rotated
+          description: Current (possibly extended) expiry; the token value is unchanged
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/DeviceToken' }
+              schema: { $ref: '#/components/schemas/DeviceTokenExpiry' }
         '401': { $ref: '#/components/responses/Problem' }
 
   /tokens/revoke:
@@ -135,6 +148,12 @@ paths:
     post:
       operationId: heartbeat
       summary: 'Report liveness; receive commands and server capabilities'
+      description: |
+        `active_run_ids` MUST list every run from its claim until its terminal report has been
+        delivered or dropped (including reports still in the outbox). A running run of this
+        daemon missing from 2 consecutive heartbeats received after its start is failed with
+        `runtime_recovery` (cancelled instead, without retry, if cancel_requested is set). Commands are level-triggered and repeated in every response until
+        their condition clears (README §6.2), so a lost response loses no command.
       tags: [daemon]
       parameters:
         - $ref: '#/components/parameters/DaemonId'
@@ -214,6 +233,10 @@ paths:
     post:
       operationId: deregisterDaemon
       summary: 'Mark all runtimes of this daemon offline (graceful shutdown)'
+      description: |
+        Runtimes go offline at once and get no new runs. Active runs keep their state; the
+        sweeper fails them with `runtime_offline` only after `reconnect_grace_s` since the last
+        heartbeat. A later heartbeat or register brings the runtimes back (README §6.6).
       tags: [daemon]
       parameters:
         - $ref: '#/components/parameters/DaemonId'
@@ -227,6 +250,9 @@ paths:
       operationId: claimRuns
       tags: [daemon]
       summary: Claim up to max_runs runs. Reserve execution slots BEFORE calling.
+      description: |
+        A partial batch is allowed. Runs moved to dispatched but left out of the response
+        SHOULD be requeued at once (compare-and-set), not after `redelivery_after_s`.
       parameters:
         - $ref: '#/components/parameters/DaemonId'
         - $ref: '#/components/parameters/ArpCapabilities'
@@ -262,6 +288,9 @@ paths:
     post:
       operationId: renewPrepareLease
       summary: 'Extend the prepare lease while the workspace is being prepared'
+      description: |
+        While the lease is alive the run is never failed with `dispatch_timeout`. The daemon
+        enforces `prepare_max_s` itself (README §6.4).
       tags: [runs]
       parameters:
         - $ref: '#/components/parameters/RunId'
@@ -310,7 +339,11 @@ paths:
     get:
       operationId: getRunStatus
       tags: [runs]
-      summary: Cancellation poll (every status_poll_s). 404 = stop immediately.
+      summary: Cancellation poll (every status_poll_s)
+      description: |
+        `cancel_requested: true` → stop the agent and send cancel-ack. A terminal `status` → stop
+        the agent at once, without cancel-ack. 404 `not_found` → stop at once; a 404 without a
+        problem document is transient.
       parameters:
         - $ref: '#/components/parameters/RunId'
         - $ref: '#/components/parameters/ArpClient'
@@ -643,7 +676,11 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }
     TerminalState:
-      description: Run is (now or already) terminal
+      description: |
+        Run is (now or already) terminal. Always final for the outbox. `already_terminal: true`
+        with a status different from the report sent means the report was superseded by a
+        server-side closure: the daemon drops it. Also returned for the dispatch token of a run
+        the server has failed, while non-terminal calls with that token get 409 `stale_dispatch`.
       content:
         application/json:
           schema:
@@ -673,6 +710,9 @@ components:
 
     Problem:
       type: object
+      description: |
+        Every ARP error carries this document. 404 and 401 are reserved for "resource does
+        not exist" and "credential not valid"; internal and storage errors use 5xx.
       required: [type, title, status, code]
       properties:
         type: { type: string }
@@ -686,9 +726,17 @@ components:
 
     DeviceToken:
       type: object
+      description: Returned only by pair/exchange; v1 never rotates the value
+      required: [device_token, expires_at]
+      properties:
+        device_token: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    DeviceTokenExpiry:
+      type: object
+      description: Answer of tokens/renew; never contains a token value
       required: [expires_at]
       properties:
-        device_token: { type: string, description: Present only when issued or rotated }
         expires_at: { type: string, format: date-time }
 
     RuntimeReport:
@@ -711,8 +759,15 @@ components:
         claim_poll_s: { type: integer, default: 30 }
         prepare_lease_s: { type: integer, default: 45 }
         prepare_lease_renew_s: { type: integer, default: 15 }
+        prepare_max_s:
+          type: integer
+          default: 600
+          description: Maximum preparation time, enforced by the daemon (fail with workspace_error or asset_unavailable)
         redelivery_after_s: { type: integer, default: 90 }
-        dispatch_timeout_s: { type: integer, default: 300 }
+        dispatch_timeout_s:
+          type: integer
+          default: 300
+          description: Applies only to dispatched runs without start and without a live prepare lease
         status_poll_s: { type: integer, default: 5 }
         event_flush_ms: { type: integer, default: 250 }
         late_event_grace_s: { type: integer, default: 60 }
@@ -728,7 +783,12 @@ components:
     DaemonCommand:
       type: object
       required: [type]
-      description: Unknown command types MUST be ignored
+      description: |
+        Unknown command types MUST be ignored. Commands are idempotent and repeated in every
+        heartbeat response until their condition clears: stop_run{run_id} while the run is listed
+        in active_run_ids and terminal on the server; refresh_runtimes until the next register;
+        update_available{version,url,signature} until ARP-Client reports that version or the
+        server withdraws it.
       properties:
         type: { type: string, examples: [refresh_runtimes, update_available, stop_run] }
         run_id: { $ref: '#/components/schemas/Uuid' }

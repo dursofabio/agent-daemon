@@ -28,6 +28,19 @@ const (
 	ReportCancelAck ReportKind = "cancel_ack"
 )
 
+// targetStatus is the run status the report sets when accepted.
+func (k ReportKind) targetStatus() arp.RunStatus {
+	switch k {
+	case ReportComplete:
+		return arp.StatusCompleted
+	case ReportFail:
+		return arp.StatusFailed
+	case ReportCancelAck:
+		return arp.StatusCancelled
+	}
+	return ""
+}
+
 // Quarantine policy (README §11): a report is moved aside only after this
 // many permanent rejections spread over at least QuarantineSpan.
 const (
@@ -147,24 +160,144 @@ const (
 	tmpPrefix     = ".tmp-"
 	quarantineDir = "quarantine"
 	quarantineSep = "~"
+	corruptDir    = "corrupt"
 )
 
 // OpenOutbox opens (creating it with mode 0700) the outbox directory and
-// removes temporary files left by a crash.
+// recovers the temporary files left by a crash. A crash after the fsync of
+// the temporary file but before its rename leaves the only copy of a report
+// there, so a temporary file is never silently deleted:
+//   - it holds a valid report and the run has no report file: it is adopted
+//     (atomically renamed into place);
+//   - it holds a valid report but the run already has a report file: the
+//     report file is the last one that was committed, the temporary one is
+//     deleted;
+//   - it does not parse as a report of the run named in the file name: it
+//     is moved to the corrupt/ subdirectory for diagnosis (see Corrupt).
+//
+// When several valid temporary files exist for a run without a report file,
+// the most recently modified one is adopted.
 func OpenOutbox(dir string) (*Outbox, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("arp outbox: %w", err)
 	}
+	if err := recoverTemps(dir); err != nil {
+		return nil, err
+	}
+	return &Outbox{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+}
+
+type tempFile struct {
+	name  string
+	runID string
+	mod   time.Time
+	valid bool
+}
+
+// recoverTemps applies the rules of OpenOutbox to dir.
+func recoverTemps(dir string) error {
 	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("arp outbox: %w", err)
+	}
+	var temps []tempFile
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), tmpPrefix) {
+			continue
+		}
+		tf := tempFile{name: e.Name()}
+		if fi, err := e.Info(); err == nil {
+			tf.mod = fi.ModTime()
+		}
+		tf.runID, tf.valid = parseTemp(dir, e.Name())
+		temps = append(temps, tf)
+	}
+	// Newest first, so the newest valid temp of a run is the one adopted.
+	sort.SliceStable(temps, func(i, j int) bool { return temps[i].mod.After(temps[j].mod) })
+	changed := false
+	for _, tf := range temps {
+		p := filepath.Join(dir, tf.name)
+		if !tf.valid {
+			if err := moveToCorrupt(dir, tf.name); err != nil {
+				return err
+			}
+			changed = true
+			continue
+		}
+		final := filepath.Join(dir, tf.runID+reportExt)
+		if _, err := os.Lstat(final); err == nil {
+			if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("arp outbox: %w", err)
+			}
+		} else if errors.Is(err, fs.ErrNotExist) {
+			if err := os.Rename(p, final); err != nil {
+				return fmt.Errorf("arp outbox: adopt %s: %w", tf.name, err)
+			}
+		} else {
+			return fmt.Errorf("arp outbox: %w", err)
+		}
+		changed = true
+	}
+	if changed {
+		return syncDir(dir)
+	}
+	return nil
+}
+
+// parseTemp reports the run id encoded in a temp file name
+// (.tmp-<run>.json-<random>) and whether the file holds a valid report of
+// that run.
+func parseTemp(dir, name string) (string, bool) {
+	rest := strings.TrimPrefix(name, tmpPrefix)
+	i := strings.LastIndex(rest, reportExt+"-")
+	if i <= 0 {
+		return "", false
+	}
+	id := rest[:i]
+	if validRunID(id) != nil {
+		return "", false
+	}
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return id, false
+	}
+	var r Report
+	if err := json.Unmarshal(b, &r); err != nil || r.validate() != nil || r.RunID != id {
+		return id, false
+	}
+	return id, true
+}
+
+// moveToCorrupt moves dir/name to dir/corrupt/, keeping it for diagnosis.
+func moveToCorrupt(dir, name string) error {
+	cd := filepath.Join(dir, corruptDir)
+	if err := os.MkdirAll(cd, 0o700); err != nil {
+		return fmt.Errorf("arp outbox: %w", err)
+	}
+	// Drop the leading dot so the file is visible to whoever inspects it.
+	dst := filepath.Join(cd, strings.TrimPrefix(name, "."))
+	if err := os.Rename(filepath.Join(dir, name), dst); err != nil {
+		return fmt.Errorf("arp outbox: move %s to %s: %w", name, corruptDir, err)
+	}
+	return syncDir(cd)
+}
+
+// Corrupt returns the sorted names of the files moved to the corrupt/
+// subdirectory (unreadable temporary files found by OpenOutbox).
+func (o *Outbox) Corrupt() ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(o.dir, corruptDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("arp outbox: %w", err)
 	}
+	var names []string
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), tmpPrefix) {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
-		}
+		names = append(names, e.Name())
 	}
-	return &Outbox{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+	sort.Strings(names)
+	return names, nil
 }
 
 // Dir returns the outbox directory.
@@ -366,7 +499,8 @@ func (o *Outbox) quarantine(runID string, kind ReportKind) error {
 type Outcome int
 
 const (
-	// OutcomeDelivered: 2xx (including already_terminal); file removed.
+	// OutcomeDelivered: 2xx, including an already_terminal answer whose
+	// status is the one the report sets; file removed.
 	OutcomeDelivered Outcome = iota + 1
 	// OutcomeStale: 409 stale_dispatch; the assignment was lost, the file is
 	// removed silently.
@@ -381,6 +515,12 @@ const (
 	OutcomeQuarantined
 	// OutcomeBusy: another goroutine is delivering this run right now.
 	OutcomeBusy
+	// OutcomeSuperseded: 200 already_terminal with a status different from
+	// the one the report sets (e.g. a complete answered with failed: the
+	// server closed the run otherwise in the meantime). Nothing more can be
+	// done: the file is removed, a warning is logged and Delivery.State
+	// carries the server's status.
+	OutcomeSuperseded
 )
 
 func (o Outcome) String() string {
@@ -395,6 +535,8 @@ func (o Outcome) String() string {
 		return "quarantined"
 	case OutcomeBusy:
 		return "busy"
+	case OutcomeSuperseded:
+		return "superseded"
 	}
 	return "unknown"
 }
@@ -402,7 +544,8 @@ func (o Outcome) String() string {
 // Delivery is the result of Deliver.
 type Delivery struct {
 	Outcome Outcome
-	// State is the server's answer when Outcome is OutcomeDelivered.
+	// State is the server's answer when Outcome is OutcomeDelivered or
+	// OutcomeSuperseded.
 	State arp.TerminalState
 	// Err is the last error (nil when delivered).
 	Err error
@@ -469,6 +612,11 @@ func (c *Client) attempt(ctx context.Context, ob *Outbox, r *Report) Delivery {
 	case err == nil:
 		if rerr := ob.remove(r.RunID); rerr != nil {
 			log.Warn("outbox: delivered but could not remove report", "err", rerr)
+		}
+		if want := r.Kind.targetStatus(); st.AlreadyTerminal && st.Status != want {
+			log.Warn("outbox: run already terminal with another outcome; report superseded",
+				"sent", string(want), "server_status", string(st.Status))
+			return Delivery{Outcome: OutcomeSuperseded, State: st}
 		}
 		return Delivery{Outcome: OutcomeDelivered, State: st}
 	case k == KindStaleDispatch:
@@ -550,11 +698,16 @@ type ReplayResult struct {
 	Stale       []string
 	Pending     []string
 	Quarantined []string
+	// Superseded lists runs that the server had already closed with another
+	// outcome (OutcomeSuperseded); their reports were removed.
+	Superseded []string
 }
 
 // ReplayOutbox makes one delivery attempt for every pending report (README
 // §11: at startup and after each reconnect). Already-terminal answers count
-// as delivered; stale reports are dropped silently; anything else stays.
+// as delivered when the status matches and as superseded otherwise (the
+// report is dropped either way); stale reports are dropped silently;
+// anything else stays.
 // Runs being delivered concurrently are reported as pending.
 func (c *Client) ReplayOutbox(ctx context.Context, ob *Outbox) (ReplayResult, error) {
 	var res ReplayResult
@@ -573,6 +726,8 @@ func (c *Client) ReplayOutbox(ctx context.Context, ob *Outbox) (ReplayResult, er
 			res.Delivered = append(res.Delivered, id)
 		case OutcomeStale:
 			res.Stale = append(res.Stale, id)
+		case OutcomeSuperseded:
+			res.Superseded = append(res.Superseded, id)
 		case OutcomeQuarantined:
 			res.Quarantined = append(res.Quarantined, id)
 			if d.SyntheticFail == OutcomePending || d.SyntheticFail == OutcomeBusy {
@@ -710,16 +865,22 @@ var ErrCancelRequested = errors.New("arp client: cancellation requested before c
 // CompleteRun performs the final status check required before complete
 // (README §6.4, lesson 23) and then delivers the complete report through the
 // outbox.
-//   - cancel_requested (or the run already cancelled): ErrCancelRequested,
-//     nothing is sent; the caller acknowledges the cancellation instead.
-//   - 404: the IsNotFound error; the run is gone.
-//   - a transient error on the check does not block the success: the
-//     complete is stored and delivered anyway.
+//   - the run is already terminal (completed, failed or cancelled): a
+//     *RunTerminalError (errors.Is ErrRunTerminal), nothing is sent and no
+//     cancel-ack either: the run is over.
+//   - cancel_requested: ErrCancelRequested, nothing is sent; the caller
+//     acknowledges the cancellation instead.
+//   - 404 not_found: the IsNotFound error; the run is gone.
+//   - a transient error on the check (including a bare 404) does not block
+//     the success: the complete is stored and delivered anyway.
 func (c *Client) CompleteRun(ctx context.Context, ob *Outbox, runID string, req arp.CompleteRequest) (Delivery, error) {
 	st, err := c.Status(ctx, runID)
 	switch {
 	case err == nil:
-		if st.CancelRequested || st.Status == arp.StatusCancelled {
+		switch PollActionOf(st, nil) {
+		case PollStop:
+			return Delivery{}, &RunTerminalError{RunID: runID, Status: st.Status}
+		case PollCancel:
 			return Delivery{}, ErrCancelRequested
 		}
 	case IsNotFound(err), IsStaleDispatch(err), KindOf(err) == KindCanceled:

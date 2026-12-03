@@ -58,3 +58,18 @@ func TestPairingRenewRevoke(t *testing.T) {
 		t.Fatalf("OnUnauthorized called %d times", unauthorized.Load())
 	}
 }
+
+// README §4.1: a daemon_id belongs to one user. Pairing it with another
+// user's code fails with 403 forbidden, which the client does not retry.
+func TestPairingDaemonIDOfAnotherUser(t *testing.T) {
+	ctx := ctxT(t)
+	h := newHarness(t) // daemonID is already paired for the default user
+	verifier := strings.Repeat("v", 50)
+	sum := sha256.Sum256([]byte(verifier))
+	code := h.fb.NewPairingCodeFor("another-user", base64.RawURLEncoding.EncodeToString(sum[:]))
+	c := h.client(func(o *client.Options) { o.Token = "" })
+	_, err := c.PairExchange(ctx, arp.PairExchangeRequest{Code: code, CodeVerifier: verifier, DeviceName: "laptop"})
+	if client.KindOf(err) != client.KindForbidden || problemCode(err) != arp.CodeForbidden || client.IsRetryable(err) {
+		t.Fatalf("pairing a daemon_id of another user: %v", err)
+	}
+}

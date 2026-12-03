@@ -54,7 +54,13 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	tok := s.issueDeviceTokenLocked(req.DaemonID)
+	// README §4.1: a daemon_id belongs to exactly one user per server.
+	if owner, owned := s.owners[req.DaemonID]; owned && owner != pc.user {
+		s.mu.Unlock()
+		writeErr(w, errForbidden("daemon_id belongs to another user"))
+		return
+	}
+	tok := s.issueDeviceTokenLocked(pc.user, req.DaemonID)
 	exp := s.deviceTokens[hashToken(tok)].expiresAt
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, arp.DeviceToken{Value: tok, ExpiresAt: arp.NewTime(exp)})
@@ -63,7 +69,8 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 const renewWindow = 7 * 24 * time.Hour
 
 // handleRenew extends the token to +90 days when less than 7 days remain
-// (README §4.3). The fake never rotates the value.
+// (README §4.3). v1 never rotates the value: the answer carries only
+// expires_at.
 func (s *Server) handleRenew(w http.ResponseWriter, _ *http.Request, who ctxDaemon) {
 	s.mu.Lock()
 	dt := s.deviceTokens[who.token]
@@ -138,6 +145,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, who ctxD
 			rt.status = arp.RuntimeUnavailable
 		}
 	}
+	// README §6.2: refresh_runtimes is satisfied by this register.
+	s.dropCommandsLocked(d.id, func(c arp.Command) bool { return c.Type == arp.CmdRefreshRuntimes })
+	s.clearSatisfiedCommandsLocked(d.id, d.client)
 	s.promoteLocked(now, &n)
 	s.mu.Unlock()
 	n.flush(s)
@@ -181,12 +191,21 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, who ctx
 		rt.lastSeen = now
 		rt.deregistered = false
 	}
-	s.daemons[who.daemonID].capabilities = parseCaps(r)
-	cmds := s.commands[who.daemonID]
-	delete(s.commands, who.daemonID)
-	// README §6.2: an active run the server considers terminal → stop_run.
+	d := s.daemons[who.daemonID]
+	d.capabilities = parseCaps(r)
+	d.client = r.Header.Get(arp.HeaderClient)
+	s.forgottenRunsLocked(who.daemonID, req.ActiveRunIDs, &n)
+	// README §6.2: commands are level-triggered and repeated until their
+	// condition clears, so a lost response loses nothing.
+	s.clearSatisfiedCommandsLocked(who.daemonID, d.client)
+	cmds := slices.Clone(s.commands[who.daemonID])
+	if cmds == nil {
+		cmds = []arp.Command{}
+	}
+	// An active run the server considers terminal → stop_run, for as long as
+	// the daemon lists it.
 	for _, id := range req.ActiveRunIDs {
-		if run, ok := s.runs[id]; ok && run.Status.Terminal() {
+		if run, ok := s.runs[id]; ok && run.Status.Terminal() && s.daemonOfLocked(run) == who.daemonID {
 			cmds = append(cmds, arp.Command{Type: arp.CmdStopRun, RunID: id})
 		}
 	}
@@ -198,6 +217,30 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, who ctx
 		ServerCapabilities: slices.Clone(s.caps),
 		Commands:           cmds,
 	})
+}
+
+// forgottenRunsLocked fails (runtime_recovery) every running run of daemonID
+// missing from active_run_ids in 2 consecutive heartbeats received after its
+// start (README §6.2, lesson 33). A run with cancel_requested is cancelled
+// instead, so that a cancelled run never comes back as a retry.
+func (s *Server) forgottenRunsLocked(daemonID string, activeIDs []string, n *notifier) {
+	for _, r := range slices.Clone(s.runOrder) {
+		if r.Status != arp.StatusRunning || s.daemonOfLocked(r) != daemonID {
+			continue
+		}
+		if slices.Contains(activeIDs, r.ID) {
+			r.missedBeats = 0
+			continue
+		}
+		r.missedBeats++
+		switch {
+		case r.missedBeats < 2:
+		case r.CancelRequested:
+			s.finishLocked(r, arp.StatusCancelled, n)
+		default:
+			s.serverFailLocked(r, arp.FailRuntimeRecovery, "run missing from active_run_ids in 2 consecutive heartbeats", n)
+		}
+	}
 }
 
 // handleRecoverOrphans fails (runtime_recovery) the dispatched and running
@@ -221,7 +264,7 @@ func (s *Server) handleRecoverOrphans(w http.ResponseWriter, r *http.Request, wh
 		if rt == nil || rt.daemonID != who.daemonID || !active(run.Status) || slices.Contains(req.PendingTerminalRunIDs, run.ID) {
 			continue
 		}
-		s.failLocked(run, arp.FailRuntimeRecovery, "daemon restarted", false, &n)
+		s.serverFailLocked(run, arp.FailRuntimeRecovery, "daemon restarted", &n)
 		resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, run.ID)
 	}
 	s.mu.Unlock()
@@ -306,47 +349,23 @@ func (s *Server) claimLocked(daemonID string, allowed map[string]bool, limit int
 		}
 		return cands[i].createdSeq < cands[j].createdSeq
 	})
-	count := func(match func(*run) bool) int {
-		c := 0
-		for _, r := range s.runOrder {
-			if active(r.Status) && match(r) {
-				c++
-			}
-		}
-		return c
-	}
-	daemonActive := count(func(r *run) bool {
-		rt := s.runtimes[r.RuntimeID]
-		return rt != nil && rt.daemonID == daemonID
-	})
+	daemonActive := s.countActiveLocked(func(r *run) bool { return s.daemonOfLocked(r) == daemonID })
 	var out []*run
 	for _, r := range cands {
 		if len(out) >= limit || daemonActive >= s.cfg.MaxConcurrentRuns {
 			break
 		}
-		a := s.agents[r.AgentID]
-		rt := s.runtimes[r.RuntimeID]
-		switch {
-		case a == nil || rt == nil:
+		if !s.claimableLocked(r, now) {
 			continue
-		case a.runtimeID != r.RuntimeID: // agent still bound to that runtime
-			continue
-		case !s.freshLocked(rt, now): // runtime fresh
-			continue
-		case count(func(o *run) bool { return o.AgentID == a.id }) >= a.spec.Concurrency:
-			continue
-		case s.rtLimit > 0 && count(func(o *run) bool { return o.RuntimeID == rt.id }) >= s.rtLimit:
-			continue
-		case count(func(o *run) bool {
-			return o.AgentID == a.id && o.Subject.Type == r.Subject.Type && o.Subject.ID == r.Subject.ID
-		}) > 0:
-			continue // another active run for the same agent and subject
 		}
 		// Dispatch token and run token are created together (step 4).
 		r.Status = arp.StatusDispatched
 		r.DispatchToken = newSecret("dsp_")
 		r.dispatchedAt = now
 		r.lastContact = now
+		r.leaseExp = time.Time{}
+		r.tokenRevoked = false
+		r.missedBeats = 0
 		r.CancelRequested = false
 		tok := newSecret(arp.RunTokenPrefix)
 		r.RunToken = tok

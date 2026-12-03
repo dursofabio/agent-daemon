@@ -9,7 +9,9 @@
 //	           brief, skills, MCP config; returns what the driver needs
 //	Finalize → on every exit: injected files out, uncommitted work saved,
 //	           injected files the agent committed removed from the branch,
-//	           lease released; returns the branch to report
+//	           lease released; returns the branch to report. Report it as
+//	           work only if Outcome.Deliverable(); with Outcome.BaselineLost
+//	           fail the run with Outcome.BaselineErr() (workspace_error)
 //	GC       → periodic cleanup of finished run folders
 //
 // Each agent working on a subject has its own run folder (layout key: scope,
@@ -65,6 +67,9 @@ var (
 	ErrFolderBusy error = &kind{"run folder busy"}
 	// ErrInvalid: the assignment is missing a field the workspace needs.
 	ErrInvalid error = &kind{"invalid assignment"}
+	// ErrBaselineLost: the branch was rewritten away from its baseline; see
+	// Outcome.BaselineLost and Outcome.BaselineErr.
+	ErrBaselineLost = worktree.ErrBaselineLost
 )
 
 // IsWorkspaceError reports whether err should be reported as

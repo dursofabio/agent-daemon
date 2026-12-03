@@ -284,9 +284,10 @@ func TestIdempotency(t *testing.T) {
 	if err != nil || d.Outcome != client.OutcomeDelivered || !d.State.AlreadyTerminal || d.State.Status != arp.StatusCompleted {
 		t.Fatalf("repeated complete: %+v %v", d, err)
 	}
-	// A fail after complete is a no-op too.
+	// A fail after complete is a no-op too: 200 already_terminal with
+	// another status, i.e. a superseded report (README §6.4), dropped.
 	d, err = c.Deliver(ctx, ob, client.FailReport(runID, arp.FailRequest{DispatchToken: tok, FailureReason: arp.FailAgentError, Message: "late"}))
-	if err != nil || d.Outcome != client.OutcomeDelivered || !d.State.AlreadyTerminal {
+	if err != nil || d.Outcome != client.OutcomeSuperseded || !d.State.AlreadyTerminal || d.State.Status != arp.StatusCompleted {
 		t.Fatalf("fail after complete: %+v %v", d, err)
 	}
 	if st := h.state(runID); st.Status != arp.StatusCompleted || st.Output != "first" || len(h.fb.Runs()) != 1 {

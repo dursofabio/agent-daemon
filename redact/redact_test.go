@@ -29,7 +29,25 @@ func TestString(t *testing.T) {
 		{"quoted value", `client_secret = "s3cr3t value"`, `client_secret = "` + Mask + `"`},
 		{"json in text", `{"password": "hunter2", "user": "bob"}`, `{"password": "` + Mask + `", "user": "bob"}`},
 		{"query string", "https://x/cb?access_token=abc123&state=1", "https://x/cb?access_token=" + Mask + "&state=1"},
-		{"source host token", "ghp_0123456789abcdefghijklmnopqrstuvwxyz", Mask},
+		{"source host token", "gh" + "p_0123456789abcdefghijklmnopqrstuvwxyz", Mask},
+		// Prefixed tokens. Fixtures are split by concatenation so that secret
+		// scanners don't mistake these fake values for real credentials.
+		{"cloud api key ending with dash", "key=AI" + "zaSyA1234567890abcdefghijklmnopqrstu- end", "key=" + Mask + " end"},
+		{"cloud api key ending with dash in quotes", `"AI` + `zaSyA1234567890abcdefghijklmnopqrst--"`, `"` + Mask + `"`},
+		{"fine-grained pat", "token host_pa" + "t_11ABCDEFG0123456789abc_DefGhiJklMnoPqrStuVwxYz0123456789 ok", "token " + Mask + " ok"},
+		{"chat app-level token", "xa" + "pp-1-A0123456789-1234567890123-abcdef0123456789", Mask},
+		{"chat refresh token", "refresh xo" + "xe-1-My0xLTEyMzQ1Njc4OTAtMTIzNDU2 end", "refresh " + Mask + " end"},
+		{"chat bot token", "xo" + "xb-1234567890-0987654321-AbCdEfGhIjKlMnOp", Mask},
+		{"live secret key", "pay with sk" + "_live_51Hx0123456789abcdefGHIJ now", "pay with " + Mask + " now"},
+		{"live restricted key", "rk" + "_live_0123456789abcdefABCDEF", Mask},
+
+		// Prefixed-token false positives.
+		{"live view identifier", "task_live_view and desk_live_mode", "task_live_view and desk_live_mode"},
+		{"short live suffix", "sk_live_short", "sk_live_short"},
+		{"xapply word", "run xapply-patch --dry-run", "run xapply-patch --dry-run"},
+		{"short pat identifier", "use the my_pat_name helper", "use the my_pat_name helper"},
+		{"pat inside identifier", "func Xhost_pat_handler()", "func Xhost_pat_handler()"},
+		{"aiza prose", "AIzaShort-text", "AIzaShort-text"},
 
 		// False positives that must stay untouched.
 		{"max tokens", "max_tokens=100 token_count=5", "max_tokens=100 token_count=5"},

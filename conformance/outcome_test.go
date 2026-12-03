@@ -3,6 +3,7 @@ package conformance_test
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,8 +77,8 @@ func TestCancelBetweenExitAndCompleteLesson23(t *testing.T) {
 }
 
 // README §11 cancel_ack_timeout_s: without an ack the sweeper cancels the
-// run; the late complete is refused by the final check and the late ack is
-// a 200 already_terminal.
+// run; the final check before complete finds the run terminal (README §6.4,
+// lesson 30: stop, send nothing) and a late ack is a 200 already_terminal.
 func TestCancelAckTimeout(t *testing.T) {
 	ctx := ctxT(t)
 	h, c, rtID, agentID := setup(t)
@@ -92,7 +93,7 @@ func TestCancelAckTimeout(t *testing.T) {
 	if s := h.state(a.Run.ID); s.Status != arp.StatusCancelled {
 		t.Fatalf("after cancel_ack_timeout_s: %s", s.Status)
 	}
-	if _, err := c.CompleteRun(ctx, ob, a.Run.ID, arp.CompleteRequest{DispatchToken: a.Run.DispatchToken}); !errors.Is(err, client.ErrCancelRequested) {
+	if _, err := c.CompleteRun(ctx, ob, a.Run.ID, arp.CompleteRequest{DispatchToken: a.Run.DispatchToken}); !errors.Is(err, client.ErrRunTerminal) {
 		t.Fatalf("CompleteRun on a cancelled run: %v", err)
 	}
 	d, err := c.Deliver(ctx, ob, client.CancelAckReport(a.Run.ID, arp.CancelAckRequest{DispatchToken: a.Run.DispatchToken}))
@@ -331,5 +332,88 @@ func TestOutboxCredentialErrorsNeverQuarantine(t *testing.T) {
 				t.Fatalf("state: %s", s.Status)
 			}
 		})
+	}
+}
+
+// Lessons 30 and 33 (README §6.2, §6.4): a running run missing from
+// active_run_ids in 2 consecutive heartbeats is failed by the server. The
+// status poll then says stop (no cancel-ack), non-terminal calls with the
+// old token are stale, and the late complete is a superseded report that
+// leaves the outbox.
+func TestForgottenRunClosedByServerLessons30And33(t *testing.T) {
+	ctx := ctxT(t)
+	h, c, rtID, agentID := setup(t)
+	ob := h.outbox()
+	a := h.running(c, agentID, rtID, "s1")
+	beat := func() {
+		t.Helper()
+		if _, err := c.Heartbeat(ctx, arp.HeartbeatRequest{Runtimes: []arp.HeartbeatRuntime{{ID: rtID, Status: arp.RuntimeAvailable}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beat()
+	if s := h.state(a.Run.ID); s.Status != arp.StatusRunning {
+		t.Fatalf("failed after one miss: %s", s.Status)
+	}
+	beat()
+	if s := h.state(a.Run.ID); s.Status != arp.StatusFailed || s.FailureReason != arp.FailRuntimeRecovery {
+		t.Fatalf("forgotten run: %+v", s)
+	}
+
+	st, err := c.Status(ctx, a.Run.ID)
+	if act := client.PollActionOf(st, err); act != client.PollStop {
+		t.Fatalf("poll of a run failed by the server: %v (%+v %v)", act, st, err)
+	}
+	_, err = c.AppendEvents(ctx, a.Run.ID, arp.EventsRequest{DispatchToken: a.Run.DispatchToken, Events: []arp.Event{{Seq: 1, Type: arp.EventText, Content: "late"}}})
+	if !client.IsStaleDispatch(err) {
+		t.Fatalf("events with the token of a run failed by the server: %v", err)
+	}
+	d, err := c.Deliver(ctx, ob, client.CompleteReport(a.Run.ID, arp.CompleteRequest{DispatchToken: a.Run.DispatchToken, Output: "done"}))
+	if err != nil || d.Outcome != client.OutcomeSuperseded || d.State.Status != arp.StatusFailed {
+		t.Fatalf("complete of a run failed by the server: %+v %v", d, err)
+	}
+	if p, _ := ob.Pending(); len(p) != 0 {
+		t.Fatalf("outbox: %v", p)
+	}
+}
+
+// Lesson 29 (README §3): a 404 or 401 without a problem document comes from
+// an intermediary and is transient: the poll keeps the agent running, the
+// heartbeat does not log out, the outbox keeps the report.
+func TestBareNotFoundAndUnauthorizedAreTransientLesson29(t *testing.T) {
+	ctx := ctxT(t)
+	var unauthorized atomic.Int32
+	h := newHarness(t)
+	c := h.client(func(o *client.Options) { o.OnUnauthorized = func(error) { unauthorized.Add(1) } })
+	rtID, _ := h.register(c)
+	agentID := h.agent(4)
+	ob := h.outbox()
+	a := h.running(c, agentID, rtID, "s1")
+
+	h.fb.FailNextRaw("GET", arp.PathStatus(a.Run.ID), 404, "text/html", "<h1>Not Found</h1>", 1)
+	st, err := c.Status(ctx, a.Run.ID)
+	if client.IsNotFound(err) || !client.IsRetryable(err) || client.PollActionOf(st, err) != client.PollContinue {
+		t.Fatalf("bare 404 on the poll: %v", err)
+	}
+
+	h.fb.FailNextRaw("POST", arp.PathHeartbeat(daemonID), 401, "text/plain", "unauthorized", 1)
+	_, err = c.Heartbeat(ctx, arp.HeartbeatRequest{ActiveRunIDs: []string{a.Run.ID}})
+	if err != nil && (client.IsUnauthorized(err) || !client.IsRetryable(err)) {
+		t.Fatalf("bare 401 on the heartbeat: %v", err)
+	}
+	if unauthorized.Load() != 0 {
+		t.Fatal("a bare 401 triggered a new login")
+	}
+
+	h.fb.FailNextRaw("POST", arp.PathComplete(a.Run.ID), 404, "", "", outboxAttempts)
+	d, err := c.Deliver(ctx, ob, client.CompleteReport(a.Run.ID, arp.CompleteRequest{DispatchToken: a.Run.DispatchToken}))
+	if d.Outcome != client.OutcomePending || client.IsNotFound(err) {
+		t.Fatalf("bare 404 on complete: %+v %v", d, err)
+	}
+	if p, _ := ob.Pending(); len(p) != 1 {
+		t.Fatalf("outbox lost the report: %v", p)
+	}
+	if s := h.state(a.Run.ID); s.Status != arp.StatusRunning {
+		t.Fatalf("run: %s", s.Status)
 	}
 }

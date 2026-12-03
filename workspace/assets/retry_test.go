@@ -148,3 +148,17 @@ func TestDefaultBackoffIsShortWithJitter(t *testing.T) {
 		}
 	}
 }
+
+type selfTransient struct{ transient bool }
+
+func (e selfTransient) Error() string   { return "self-classified" }
+func (e selfTransient) Transient() bool { return e.transient }
+
+func TestIsTransientSelfClassified(t *testing.T) {
+	if !IsTransient(fmt.Errorf("fetch: %w", selfTransient{true})) {
+		t.Fatal("an error reporting Transient() == true must be transient")
+	}
+	if IsTransient(selfTransient{false}) {
+		t.Fatal("an error reporting Transient() == false must not be transient")
+	}
+}

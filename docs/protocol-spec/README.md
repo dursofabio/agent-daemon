@@ -1,6 +1,6 @@
 # Agent Run Protocol (ARP) v1 — specifica
 
-> Bozza 0.2 del 2026-12-03. Contratto fra **daemon** (laptop, pilota agenti di coding) e **server ARP** (qualsiasi implementazione, in qualsiasi linguaggio, che rispetta questo documento).
+> Bozza 0.3 del 2026-12-03. Contratto fra **daemon** (laptop, pilota agenti di coding) e **server ARP** (qualsiasi implementazione, in qualsiasi linguaggio, che rispetta questo documento).
 > File compagno: [`openapi.yaml`](openapi.yaml), la forma esatta di richieste e risposte. In caso di conflitto **vale questo documento**, e l'OpenAPI va corretto.
 > Le parole **DEVE / NON DEVE / DOVREBBE / PUÒ** hanno il senso di RFC 2119.
 > Gli identificativi (endpoint, campi, valori enum) sono in inglese perché sono parte del contratto.
@@ -23,7 +23,7 @@ ARP descrive **come una run di agente viene assegnata a una macchina, eseguita e
    - Eventi: deduplicati per `(run, seq)`.
    - Esiti: terminali una volta sola. Una ripetizione restituisce 200.
    - Uso dei token: snapshot cumulativi che sovrascrivono il precedente.
-3. **Fencing.** Ogni assegnazione ha un `dispatch_token`. Chi lo perde (riassegnazione, timeout) riceve 409 e DEVE scartare il proprio lavoro senza rumore.
+3. **Fencing.** Ogni assegnazione ha un `dispatch_token`. Chi lo perde (riconsegna, fallimento deciso dal server) riceve 409 e DEVE scartare il proprio lavoro senza rumore. Unica eccezione: gli esiti terminali di una run già chiusa dal server ricevono 200 `already_terminal`, per l'idempotenza (§6.4).
 4. **Si fallisce in modo chiuso.** Capability assente = non supportata. Token di run assente = l'agente non parte.
 
 ---
@@ -32,7 +32,7 @@ ARP descrive **come una run di agente viene assegnata a una macchina, eseguita e
 
 | Termine | Significato |
 |---|---|
-| **Daemon** | processo su una macchina, identificato da `daemon_id` (UUIDv7 generato alla prima esecuzione e salvato in un file 0600). Appartiene a un **utente** |
+| **Daemon** | processo su una macchina, identificato da `daemon_id` (UUIDv7 generato alla prima esecuzione e salvato in un file 0600). Il daemon usa **un** `daemon_id` per ogni coppia (server, profilo). Sul server il `daemon_id` appartiene a **un solo utente** (§4.1) |
 | **Runtime** | coppia daemon × provider di agente installato (`claude`, `codex`, `acp:opencode`…). Un laptop con Claude e Codex = 2 runtime |
 | **Agent** | configurazione salvata sul server (provider, modello, istruzioni, limiti), legata a **un** runtime |
 | **Run** | una singola esecuzione di un agente su un `subject`. Ha stati (§5), eventi (§8), uso dei token, esito |
@@ -59,7 +59,7 @@ ARP descrive **come una run di agente viene assegnata a una macchina, eseguita e
 |---|---|---|---|
 | 400 | `invalid_request` | payload non valido | non ritenta, registra nel log |
 | 401 | `token_invalid` / `token_expired` | credenziale non valida | device: chiede un nuovo login. Run: termina l'agente |
-| 403 | `forbidden` | il token non autorizza la risorsa (es. `daemon_id` nel path diverso da quello del token) | non ritenta, registra nel log |
+| 403 | `forbidden` | il token non autorizza la risorsa (es. `daemon_id` nel path diverso da quello del token, o `daemon_id` di un altro utente al pairing) | non ritenta, registra nel log |
 | 403 | `runtime_not_owned` | runtime non di questo daemon | lo rimuove, si ri-registra |
 | 404 | `not_found` | run o daemon sconosciuto | run: interrompe **subito** l'agente (§6.4). Daemon: si ri-registra |
 | 409 | `stale_dispatch` | `dispatch_token` superato | scarta il lavoro **senza segnalarlo** |
@@ -67,6 +67,11 @@ ARP descrive **come una run di agente viene assegnata a una macchina, eseguita e
 | 422 | `capability_required` | manca una capability necessaria | logga; l'aggiornamento del daemon è a carico dell'operatore |
 | 429 | `rate_limited` | troppe richieste | rispetta `Retry-After` |
 | 5xx, 408, rete | — | transitorio | ritenta con backoff (§11) |
+
+**404 e 401: azioni distruttive solo con il `code`.** Su un 404 o un 401 il daemon interrompe un agente, scarta un esito, chiede un nuovo login o si ri-registra **solo** se la risposta è un problem document con `code` `not_found` (404) o `token_invalid` / `token_expired` (401).
+- Un 404 o un 401 **senza** problem document (o senza uno di quei `code`) viene da un intermediario (proxy, bilanciatore, URL sbagliato): per il daemon è **transitorio**, come un 5xx.
+- Il server NON DEVE rispondere 404 o 401 per errori interni o di storage: usa un 5xx. Un 404 `not_found` afferma che la risorsa non esiste; un 401 che la credenziale non vale.
+- Unica eccezione: il 404 del canale di sveglia per un trasporto non supportato (§9.1) non è distruttivo in nessun caso.
 
 ---
 
@@ -82,14 +87,17 @@ ARP descrive **come una run di agente viene assegnata a una macchina, eseguita e
 **Regole:**
 - `code` vale una volta sola, per al massimo 120 s.
 - Il `device_token` è legato a `(user, daemon_id)`. Il server salva solo lo SHA-256.
+- Un `daemon_id` appartiene a **un solo utente** per server. Il pairing di un `daemon_id` già legato a un altro utente DEVE fallire con 403 `forbidden`: il daemon non ritenta e chiede all'utente di reinizializzare il profilo (nuovo `daemon_id`). Un nuovo pairing dello stesso utente con lo stesso `daemon_id` è ammesso (nuovo login).
+- Il daemon usa un `daemon_id` distinto per ogni coppia (server, profilo), e lo conserva per tutta la vita del profilo.
 
 ### 4.2 Login senza browser (fase 2)
 `POST /pair/device-code`, in stile OAuth Device Authorization Grant. Riservato: non fa parte della v1.
 
 ### 4.3 Rinnovo e revoca
 - `POST /tokens/renew`: il daemon lo chiama all'avvio e ogni 72 h. Il server decide se estendere: lo fa quando restano meno di 7 giorni, portando la scadenza a +90 giorni. Il daemon **non** interpreta la scadenza.
+  - In v1 il device token **non ruota**: il rinnovo estende solo `expires_at` e il valore resta lo stesso. La risposta contiene solo `expires_at`, mai un nuovo `device_token`; il valore arriva solo da `POST /pair/exchange`.
 - `POST /tokens/revoke`: chiamato dal logout. Il server DEVE invalidare il token.
-- Un 401 su qualsiasi chiamata: il daemon smette di prendere lavori e chiede un nuovo login. Le run già in corso continuano: hanno il loro token di run e l'outbox.
+- Un 401 con `code` `token_invalid` o `token_expired` su qualsiasi chiamata: il daemon smette di prendere lavori e chiede un nuovo login. Le run già in corso continuano: hanno il loro token di run e l'outbox. Un 401 senza problem document è transitorio (§3).
 
 ---
 
@@ -128,8 +136,8 @@ stateDiagram-v2
 | Valore | Ritentabile | Sessione da scartare |
 |---|---|---|
 | `runtime_offline` | sì, come `deferred` finché il runtime non torna | no |
-| `runtime_recovery` (daemon riavviato) | sì | no |
-| `dispatch_timeout` | sì | no |
+| `runtime_recovery` (daemon riavviato, o run dimenticata dal daemon, §6.2) | sì | no |
+| `dispatch_timeout` (§11) | sì | no |
 | `provider_network` | sì (fino a 3 tentativi, ultimo ritardato) | no |
 | `agent_error` | no | no |
 | `agent_timeout` (watchdog di inattività) | no | sì |
@@ -174,7 +182,7 @@ sequenceDiagram
 ```
 
 ### 6.1 Registrazione
-`POST /daemons/register`. Si chiama all'avvio, a ogni cambio dei runtime rilevati e dopo un 404 sull'heartbeat.
+`POST /daemons/register`. Si chiama all'avvio, a ogni cambio dei runtime rilevati, dopo un comando `refresh_runtimes` e dopo un 404 `not_found` sull'heartbeat.
 - **Richiesta:** `daemon_id`, `device_name`, `runtimes[]` (`provider`, `version`, `status: available|unavailable`, `unavailable_reason?`).
 - **Risposta:**
   - `runtimes[]` con `id` assegnato dal server, upsert su `(daemon_id, provider)`;
@@ -194,9 +202,23 @@ Il server porta a `failed` (`runtime_recovery`) le run in `dispatched`/`running`
 `POST /daemons/{id}/heartbeat`, ogni `heartbeat_interval_s` (default 15).
 - **Richiesta:** `runtimes[]` (`id`, `status`), `active_run_ids[]`.
 - **Risposta:** `server_time`, `server_capabilities[]`, `commands[]`.
-  - Comandi v1: `refresh_runtimes`, `update_available{version,url,signature}`.
-  - Comandi sconosciuti: ignorati.
-- Una run in `active_run_ids` che il server considera terminale porta all'invio del comando `stop_run{run_id}`.
+
+**`active_run_ids`.** Il daemon DEVE elencare ogni run dal momento in cui la riceve in un claim finché non ha consegnato (o scartato, §6.4) il suo esito terminale, comprese quelle con l'esito ancora nell'outbox.
+
+**Run dimenticata.** Una run `running` di questo daemon che manca da `active_run_ids` in **2 heartbeat consecutivi** ricevuti dopo il suo `start` passa a `failed` (`runtime_recovery`), quindi viene ritentata. Se ha `cancel_requested`, passa invece a `cancelled`, senza retry. Due heartbeat, e non uno, tollerano un heartbeat partito prima dello `start`.
+
+**Comandi v1:**
+
+| Comando | Significato | Quando il server smette di inviarlo |
+|---|---|---|
+| `stop_run{run_id}` | la run è in `active_run_ids` ma per il server è terminale: il daemon ferma l'agente, se gira ancora | quando la run non compare più in `active_run_ids` |
+| `refresh_runtimes` | il daemon rileva di nuovo i runtime e chiama `register` (§6.1) | alla prima `register` successiva |
+| `update_available{version,url,signature}` | è disponibile un aggiornamento firmato (§12) | quando il daemon si presenta con quella versione nell'header `ARP-Client`, o quando il server ritira l'aggiornamento |
+
+**Regole dei comandi:**
+- I comandi descrivono uno **stato**, non un evento: il server li ripete in **ogni** risposta all'heartbeat finché la condizione non viene meno. Una risposta persa non perde quindi nessun comando.
+- Per questo i comandi sono **idempotenti**: il daemon DEVE tollerare di riceverli più volte (per esempio, un solo aggiornamento per `version`, un solo stop per run).
+- Comandi sconosciuti: ignorati.
 
 ### 6.3 Claim
 `POST /daemons/{id}/claim`.
@@ -217,6 +239,7 @@ Il server porta a `failed` (`runtime_recovery`) le run in `dispatched`/`running`
 4. creazione di `dispatch_token` e `run_token` nella stessa transazione.
 
 Un errore su un elemento non annulla quelli già assegnati: si restituisce un batch parziale.
+- Le run già portate a `dispatched` ma **non incluse** nella risposta (per esempio per un errore a metà batch) DOVREBBERO tornare subito `queued`, con una scrittura condizionata allo stato e al `dispatch_token`, invece di aspettare `redelivery_after_s`.
 
 **Risposta:** `runs[]` di tipo `RunAssignment` (§6.5), più `next_poll_after_ms`.
 
@@ -224,15 +247,23 @@ Un errore su un elemento non annulla quelli già assegnati: si restituisce un ba
 
 ### 6.4 Preparazione, start, cancellazione
 - **Preparazione:** finché prepara la worktree, il daemon chiama `POST /runs/{id}/prepare-lease {dispatch_token}` ogni `prepare_lease_renew_s` (15). Il lease dura `prepare_lease_s` (45).
+  - Finché il lease è vivo, il server non fallisce la run per `dispatch_timeout` (§11).
+  - Il daemon DEVE quindi imporsi un limite proprio: se la preparazione supera `prepare_max_s` (600), smette di rinnovare il lease e chiama `fail` con `asset_unavailable` se è bloccato sullo scaricamento delle skill, altrimenti con `workspace_error`.
 - **Start:** `POST /runs/{id}/start {dispatch_token, runtime_id, capabilities}` porta la run a `running`.
   - 409 `stale_dispatch`: il daemon pulisce, **non** avvia l'agente e non invia altro.
   - Il daemon NON DEVE avviare l'agente prima di un `start` riuscito.
   - `start` o `prepare-lease` su una run cancellata mentre era `dispatched`: 409 `invalid_transition`. Il daemon pulisce e non ritenta.
-- **Cancellazione:** il daemon interroga `GET /runs/{id}/status` ogni `status_poll_s` (5). Risposta: `{status, cancel_requested}`.
+- **Cancellazione e stato:** il daemon interroga `GET /runs/{id}/status` ogni `status_poll_s` (5). Risposta: `{status, cancel_requested}`.
   - `cancel_requested: true` → interrompe l'agente (cancellazione nativa, poi kill del gruppo di processi) e manda `cancel-ack`.
-  - `404` → stop immediato, senza `cancel-ack`.
+  - `status` terminale (`completed`, `failed`, `cancelled`) → il daemon DEVE fermare **subito** l'agente, **senza** `cancel-ack`: la run è già chiusa (sweeper, `recover-orphans`, cancellazione d'ufficio).
+  - 404 `not_found` → stop immediato, senza `cancel-ack`. Un 404 senza problem document è transitorio (§3).
   - Errori di rete o 5xx sul poll NON DEVONO interrompere l'agente.
   - Prima di inviare `complete`, il daemon DEVE fare un ultimo `status`: una cancellazione arrivata nel frattempo vince.
+- **Esito scavalcato.** Un 200 a `complete`, `fail` o `cancel-ack` chiude sempre l'esito nell'outbox. Se la risposta ha `already_terminal: true` e uno `status` diverso da quello dell'esito inviato, l'esito è stato **scavalcato** da una chiusura decisa dal server: il daemon lo scarta, non lo ritenta e lo registra nel log.
+- **Run chiusa dal server.** Quando è il server a portare una run a `failed` (sweeper, `recover-orphans`, run dimenticata, `runtime_offline`), il suo `dispatch_token` viene invalidato:
+  - le chiamate non terminali (`prepare-lease`, `start`, `events`, `usage`, `session`) con quel token ricevono 409 `stale_dispatch`;
+  - `complete`, `fail` e `cancel-ack` con quel token ricevono invece 200 `already_terminal` con lo stato attuale, per l'idempotenza: per il daemon l'esito è chiuso (consegnato se lo stato coincide, altrimenti scavalcato).
+  - Le cancellazioni (utente, `cancel_ack_timeout_s`) non invalidano il token: valgono le regole qui sopra e la tolleranza di `late_event_grace_s` (§11).
 
 ### 6.5 RunAssignment
 
@@ -270,6 +301,13 @@ Contenuto preparato dall'app ospite. Il daemon lo tratta come opaco, salvo i cam
 - **Brief.** Il `brief` DEVE essere identico fra le run dello stesso agente e subject, se la configurazione non cambia: è il prefisso della cache dei prompt. Il contenuto del singolo turno va in `prompt`.
 - **Policy.** In v1 il server indica solo il **nome** del profilo. La definizione dei profili (cosa si consente in automatico, cosa si nega, per ogni provider) è nell'Appendice A, **da decidere**. Un profilo sconosciuto al daemon → `fail` con `policy_denied`.
 - **Resume.** Se il daemon non può riprendere `resume.session_id` (sessione non trovata, cartella cambiata), DEVE partire da una sessione nuova e anteporre al prompt una nota di continuità persa. Lo segnala con l'evento `status{code:"resume_rejected"}`.
+
+### 6.6 Arresto ordinato
+`POST /daemons/{id}/deregister`, senza corpo, risposta 204. Il daemon lo chiama quando si ferma in modo ordinato (logout, arresto del servizio, aggiornamento).
+- Il server segna **subito** offline tutti i runtime del daemon: non gli assegna più run, senza aspettare `runtime_stale_after_s`.
+- Le run attive del daemon **mantengono il loro stato**. Si applicano le regole dello sweeper (§11): se il daemon non torna entro `reconnect_grace_s` dall'ultimo heartbeat, falliscono come `runtime_offline`; se torna, al riavvio `recover-orphans` chiude quelle rimaste orfane (§6.1).
+- Un heartbeat o una `register` successivi riportano online i runtime.
+- Prima di chiamarlo, il daemon DOVREBBE fermare le proprie run e consegnare i loro esiti, o lasciarli nell'outbox.
 
 ---
 
@@ -376,6 +414,7 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 - Connessione morta: nessun byte (SSE) o nessun frame, compresi i frame di controllo ping/pong (WebSocket), per più di 2 × `wake.keepalive_s`. Il daemon la chiude e riconnette.
 - Riconnessione: backoff da 1 a 30 s con ±20% di jitter. Il backoff si azzera solo se la connessione è rimasta viva almeno 10 s dopo `ready`. Dopo ogni riconnessione: claim di recupero, replay dell'outbox, poll dello stato delle run attive.
 - Lato server: se il server notifica altri client (per esempio un'interfaccia web) dell'accodamento di una run, DEVE farlo **prima** della sveglia al daemon.
+- Lato server: oltre che all'accodamento, il server DOVREBBE inviare `run.available` anche quando una transizione a uno stato terminale **sblocca** lavoro in coda per quel daemon (limite di concorrenza dell'agente o del runtime, o vincolo dello stesso agente sullo stesso subject). Senza, il daemon lo scoprirebbe solo al poll successivo.
 
 ---
 
@@ -427,8 +466,8 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 - prima del primo invio, l'esito viene scritto su disco: un file per run, 0600, scrittura su temp + fsync + rename;
 - directory separata per server, profilo e daemon. **Mai credenziali nel file** (device token, token di run). Il `dispatch_token` sì: è un valore di fencing, serve a consegnare l'esito e non dà accesso a nulla;
 - retry con backoff 4/8/16/32/64 s su 5xx, 408, 429 e errori di rete; poi replay all'avvio e a ogni riconnessione, con backoff fino a 5 min;
-- il file si cancella solo dopo un 2xx;
-- **quarantena** solo dopo 3 rifiuti permanenti (4xx diversi da 401, 403, 408 e 429: i problemi di credenziali non sono un rifiuto dell'esito, vedi §4.3) distribuiti su almeno 10 minuti. Un `complete` in quarantena genera un `fail` sintetico (`agent_error`, con il motivo del rifiuto nel messaggio e `session_id`/`branch` dell'originale), e l'originale viene conservato per diagnosi. Senza, la run resterebbe `running` per sempre;
+- il file si cancella solo dopo un 2xx (anche `already_terminal` con stato diverso: esito scavalcato, §6.4);
+- **quarantena** solo dopo 3 rifiuti permanenti (4xx con problem document, diversi da 401, 403, 408 e 429: i problemi di credenziali non sono un rifiuto dell'esito, vedi §4.3; un 4xx senza problem document è transitorio, §3) distribuiti su almeno 10 minuti. Un `complete` in quarantena genera un `fail` sintetico (`agent_error`, con il motivo del rifiuto nel messaggio e `session_id`/`branch` dell'originale), e l'originale viene conservato per diagnosi. Senza, la run resterebbe `running` per sempre;
 - un successo che non si riesce a consegnare per errori **transitori** (rete, 5xx, 408, 429) NON DEVE mai diventare un fallimento: resta nell'outbox finché non passa. Solo la quarantena qui sopra, cioè un rifiuto permanente del server, porta al `fail` sintetico.
 
 **Parametri** (inviati dal server in `config`, con questi valori di default):
@@ -439,9 +478,10 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 | `runtime_stale_after_s` | 150 | il server lo segna offline. DEVE essere > 2 × heartbeat |
 | `reconnect_grace_s` | 10800 | le run di un runtime offline falliscono come `runtime_offline` solo dopo questo tempo |
 | `claim_poll_s` | 30 | ±20% di jitter |
-| `prepare_lease_s` / `prepare_lease_renew_s` | 45 / 15 | |
-| `redelivery_after_s` | 90 | `dispatched` senza lease → di nuovo `queued` |
-| `dispatch_timeout_s` | 300 | `dispatched` bloccata con runtime vivo → `failed` (`dispatch_timeout`) |
+| `prepare_lease_s` / `prepare_lease_renew_s` | 45 / 15 | il lease è vivo per `prepare_lease_s` dopo l'ultimo `prepare-lease` |
+| `prepare_max_s` | 600 | durata massima della preparazione, **imposta dal daemon** (§6.4): oltre, `fail` con `workspace_error` o `asset_unavailable` |
+| `redelivery_after_s` | 90 | `dispatched` senza `start` né rinnovi del lease da questo tempo → di nuovo `queued` |
+| `dispatch_timeout_s` | 300 | `dispatched` da questo tempo, senza `start`, **senza lease vivo** e con runtime vivo → `failed` (`dispatch_timeout`) |
 | `status_poll_s` | 5 | |
 | `event_flush_ms` | 250 | |
 | `late_event_grace_s` | 60 | eventi e uso dei token accettati fino a 60 s dopo l'esito terminale (flush finale del daemon). Oltre: 409 `invalid_transition` |
@@ -452,9 +492,13 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 
 **Sweeper (server, ogni 30 s):**
 - runtime → offline dopo `runtime_stale_after_s`;
-- `dispatched` → riconsegna o `dispatch_timeout`;
+- `dispatched`, nell'ordine:
+  1. lease vivo → nessuna azione: una preparazione lunga ma viva non fallisce mai per `dispatch_timeout`;
+  2. runtime vivo e `dispatched` da almeno `dispatch_timeout_s` → `failed(dispatch_timeout)`;
+  3. nessun `start` né rinnovo del lease da `redelivery_after_s` → riconsegna (`queued`, nuovo `dispatch_token`);
 - run di runtime offline oltre `reconnect_grace_s` → `failed(runtime_offline)` + retry `deferred`;
-- **una run `running` non viene mai chiusa a orologio se il suo runtime manda heartbeat.** Vale solo il watchdog di inattività del daemon.
+- **una run `running` non viene mai chiusa a orologio se il suo runtime manda heartbeat.** Vale solo il watchdog di inattività del daemon. Fa eccezione la run dimenticata (§6.2), che il daemon stesso non elenca più.
+- Ogni fallimento deciso dal server invalida il `dispatch_token` della run (§6.4).
 
 ---
 
@@ -470,6 +514,7 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 5. Gli aggiornamenti del daemon DEVONO essere **firmati**: il checksum da solo non basta. Si applicano solo quando non ci sono run attive.
 6. Redazione dei segreti su entrambi i lati (§8).
 7. Path locali validati dal daemon: niente `/`, `$HOME`, cartelle di sistema, anche dopo la risoluzione dei symlink.
+8. **Un solo processo per profilo.** Il daemon DEVE tenere, per tutta la vita del processo, un lock esclusivo del sistema operativo (per esempio `flock` su un file nella cartella del profilo) per ogni coppia (server, profilo). Due processi con lo stesso `daemon_id` non devono mai girare insieme: il secondo, all'avvio, chiamerebbe `recover-orphans` e farebbe fallire le run vive del primo. Se il lock è già preso, il secondo processo esce con un errore chiaro.
 
 ---
 
@@ -495,7 +540,13 @@ Una suite di test di conformità (fase 1) DEVE coprire almeno:
 - sveglia: `ready` come primo messaggio, keepalive entro `wake.keepalive_s`, nomi sconosciuti ignorati;
 - token di run rifiutato dopo lo stato terminale;
 - `max_runs: 0` non assegna nulla;
-- byte NUL rimossi.
+- byte NUL rimossi;
+- 404 o 401 senza problem document trattati come transitori dal daemon;
+- run chiusa dal server: chiamate non terminali → 409 `stale_dispatch`, esiti → 200 `already_terminal`;
+- lease vivo: nessun `dispatch_timeout`;
+- comandi dell'heartbeat ripetuti dopo una risposta persa;
+- run `running` assente da `active_run_ids` per 2 heartbeat → `failed(runtime_recovery)`;
+- pairing di un `daemon_id` di un altro utente → 403.
 
 Il **server** viene testato con un daemon finto, il **daemon** con un server finto che implementa questo OpenAPI.
 

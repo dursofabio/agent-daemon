@@ -26,11 +26,26 @@ func (s *Server) runLocked(r *http.Request, who ctxDaemon) (*run, *httpError) {
 	return run, nil
 }
 
-// fenced checks the dispatch token against the current assignment
-// (README §1.3). It is checked before anything else, so that an old
-// assignment never gets a 200, not even already_terminal.
+// fenced checks the dispatch token of a terminal call (complete, fail,
+// cancel-ack) against the current assignment (README §1.3). It is checked
+// before anything else, so that a redelivered assignment never gets a 200,
+// not even already_terminal. The token of a run failed by the server still
+// passes here, so that its terminal calls get 200 already_terminal.
 func fenced(run *run, token string) *httpError {
 	if run.DispatchToken == "" || token != run.DispatchToken {
+		return errStale()
+	}
+	return nil
+}
+
+// fencedLive is fenced for the non-terminal calls (prepare-lease, start,
+// events, usage, session): the token of a run failed by the server gets
+// 409 stale_dispatch (README §6.4).
+func fencedLive(run *run, token string) *httpError {
+	if herr := fenced(run, token); herr != nil {
+		return herr
+	}
+	if run.tokenRevoked {
 		return errStale()
 	}
 	return nil
@@ -88,23 +103,22 @@ func withRun[T any](s *Server, w http.ResponseWriter, r *http.Request, who ctxDa
 
 func (s *Server) handlePrepareLease(w http.ResponseWriter, r *http.Request, who ctxDaemon) {
 	withRun(s, w, r, who, &arp.FencedRequest{}, func(run *run, req *arp.FencedRequest, now time.Time, _ *notifier) (int, any, *httpError) {
-		if herr := fenced(run, req.DispatchToken); herr != nil {
+		if herr := fencedLive(run, req.DispatchToken); herr != nil {
 			return 0, nil, herr
 		}
 		if run.Status != arp.StatusDispatched {
 			return 0, nil, errTransition("prepare lease only while dispatched")
 		}
 		run.lastContact = now
-		return http.StatusOK, arp.PrepareLeaseResponse{
-			LeaseExpiresAt: arp.NewTime(now.Add(time.Duration(s.cfg.PrepareLeaseS) * time.Second)),
-		}, nil
+		run.leaseExp = now.Add(time.Duration(s.cfg.PrepareLeaseS) * time.Second)
+		return http.StatusOK, arp.PrepareLeaseResponse{LeaseExpiresAt: arp.NewTime(run.leaseExp)}, nil
 	})
 }
 
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request, who ctxDaemon) {
 	caps := parseCaps(r)
 	withRun(s, w, r, who, &arp.StartRequest{}, func(run *run, req *arp.StartRequest, now time.Time, _ *notifier) (int, any, *httpError) {
-		if herr := fenced(run, req.DispatchToken); herr != nil {
+		if herr := fencedLive(run, req.DispatchToken); herr != nil {
 			return 0, nil, herr
 		}
 		rt, ok := s.runtimes[req.RuntimeID]
@@ -134,6 +148,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request, who ctxDaem
 		}
 		run.Status = arp.StatusRunning
 		run.lastContact = now
+		run.missedBeats = 0
 		return http.StatusOK, arp.StatusResponse{Status: run.Status, CancelRequested: run.CancelRequested}, nil
 	})
 }
@@ -185,7 +200,7 @@ func (s *Server) handlePostEvents(w http.ResponseWriter, r *http.Request, who ct
 	}
 	rawOK := slices.Contains(s.caps, arp.CapEventsRaw)
 	withRun[struct{}](s, w, r, who, nil, func(run *run, _ *struct{}, now time.Time, _ *notifier) (int, any, *httpError) {
-		if herr := fenced(run, req.DispatchToken); herr != nil {
+		if herr := fencedLive(run, req.DispatchToken); herr != nil {
 			return 0, nil, herr
 		}
 		if herr := s.lateOK(run, now); herr != nil {
@@ -270,7 +285,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, who ctxDaem
 				return 0, nil, errBadRequest("invalid usage entry")
 			}
 		}
-		if herr := fenced(run, req.DispatchToken); herr != nil {
+		if herr := fencedLive(run, req.DispatchToken); herr != nil {
 			return 0, nil, herr
 		}
 		if herr := s.lateOK(run, now); herr != nil {
@@ -294,7 +309,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, who ctxDa
 		if req.SessionID == "" {
 			return 0, nil, errBadRequest("session_id is required")
 		}
-		if herr := fenced(run, req.DispatchToken); herr != nil {
+		if herr := fencedLive(run, req.DispatchToken); herr != nil {
 			return 0, nil, herr
 		}
 		if !active(run.Status) {
@@ -324,7 +339,7 @@ func setContinuity(run *run, sessionID, branch *string) {
 }
 
 func (s *Server) handleComplete(w http.ResponseWriter, r *http.Request, who ctxDaemon) {
-	withRun(s, w, r, who, &arp.CompleteRequest{}, func(run *run, req *arp.CompleteRequest, _ time.Time, _ *notifier) (int, any, *httpError) {
+	withRun(s, w, r, who, &arp.CompleteRequest{}, func(run *run, req *arp.CompleteRequest, _ time.Time, n *notifier) (int, any, *httpError) {
 		if herr := fenced(run, req.DispatchToken); herr != nil {
 			return 0, nil, herr
 		}
@@ -337,7 +352,7 @@ func (s *Server) handleComplete(w http.ResponseWriter, r *http.Request, who ctxD
 		run.Output = req.Output
 		run.Stats = req.Stats
 		setContinuity(run, req.SessionID, req.Branch)
-		s.finishLocked(run, arp.StatusCompleted)
+		s.finishLocked(run, arp.StatusCompleted, n)
 		return http.StatusOK, arp.TerminalState{Status: run.Status}, nil
 	})
 }
@@ -366,7 +381,7 @@ func (s *Server) handleFail(w http.ResponseWriter, r *http.Request, who ctxDaemo
 }
 
 func (s *Server) handleCancelAck(w http.ResponseWriter, r *http.Request, who ctxDaemon) {
-	withRun(s, w, r, who, &arp.CancelAckRequest{}, func(run *run, req *arp.CancelAckRequest, _ time.Time, _ *notifier) (int, any, *httpError) {
+	withRun(s, w, r, who, &arp.CancelAckRequest{}, func(run *run, req *arp.CancelAckRequest, _ time.Time, n *notifier) (int, any, *httpError) {
 		if herr := fenced(run, req.DispatchToken); herr != nil {
 			return 0, nil, herr
 		}
@@ -378,7 +393,7 @@ func (s *Server) handleCancelAck(w http.ResponseWriter, r *http.Request, who ctx
 		}
 		setContinuity(run, req.SessionID, req.Branch)
 		run.CleanupConfirmed = req.CleanupConfirmed
-		s.finishLocked(run, arp.StatusCancelled)
+		s.finishLocked(run, arp.StatusCancelled, n)
 		return http.StatusOK, arp.TerminalState{Status: run.Status}, nil
 	})
 }

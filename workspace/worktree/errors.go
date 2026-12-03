@@ -51,6 +51,11 @@ var (
 	ErrBadSubpath error = &kind{"invalid subpath"}
 	// ErrBaseRef: base_ref does not resolve to a commit.
 	ErrBaseRef error = &kind{"base ref not found"}
+	// ErrBaselineLost: the branch no longer contains its baseline (the agent
+	// reset, rebased or squashed it away from the snapshot of the developer's
+	// state). Finalize does not return it: it sets Result.BaselineLost, and
+	// the caller decides (see the package doc).
+	ErrBaselineLost error = &kind{"branch no longer contains its baseline"}
 	// ErrNotLinkedWorktree: Remove was asked to delete something that is not
 	// a linked worktree of the repository.
 	ErrNotLinkedWorktree error = &kind{"not a linked worktree"}

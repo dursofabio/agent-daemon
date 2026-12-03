@@ -143,7 +143,9 @@ type PairExchangeRequest struct {
 	DeviceName   string `json:"device_name"`
 }
 
-// DeviceToken: Value is present only when issued or rotated.
+// DeviceToken is the answer of pair/exchange and tokens/renew. Value is set
+// only by pair/exchange: v1 never rotates the device token, and renew only
+// extends ExpiresAt (README §4.3).
 type DeviceToken struct {
 	Value     string `json:"device_token,omitempty"`
 	ExpiresAt Time   `json:"expires_at"`
@@ -196,6 +198,7 @@ type Config struct {
 	ClaimPollS         int        `json:"claim_poll_s,omitempty"`
 	PrepareLeaseS      int        `json:"prepare_lease_s,omitempty"`
 	PrepareLeaseRenewS int        `json:"prepare_lease_renew_s,omitempty"`
+	PrepareMaxS        int        `json:"prepare_max_s,omitempty"`
 	RedeliveryAfterS   int        `json:"redelivery_after_s,omitempty"`
 	DispatchTimeoutS   int        `json:"dispatch_timeout_s,omitempty"`
 	StatusPollS        int        `json:"status_poll_s,omitempty"`
@@ -220,6 +223,7 @@ func DefaultConfig() Config {
 		ClaimPollS:         30,
 		PrepareLeaseS:      45,
 		PrepareLeaseRenewS: 15,
+		PrepareMaxS:        600,
 		RedeliveryAfterS:   90,
 		DispatchTimeoutS:   300,
 		StatusPollS:        5,
@@ -246,6 +250,7 @@ func (c Config) WithDefaults() Config {
 	fill(&c.ClaimPollS, d.ClaimPollS)
 	fill(&c.PrepareLeaseS, d.PrepareLeaseS)
 	fill(&c.PrepareLeaseRenewS, d.PrepareLeaseRenewS)
+	fill(&c.PrepareMaxS, d.PrepareMaxS)
 	fill(&c.RedeliveryAfterS, d.RedeliveryAfterS)
 	fill(&c.DispatchTimeoutS, d.DispatchTimeoutS)
 	fill(&c.StatusPollS, d.StatusPollS)
@@ -274,7 +279,10 @@ type HeartbeatResponse struct {
 	Commands           []Command `json:"commands"`
 }
 
-// Daemon commands carried by heartbeat. Unknown types MUST be ignored.
+// Daemon commands carried by heartbeat (README §6.2). Unknown types MUST be
+// ignored. Commands are level-triggered: the server repeats them in every
+// heartbeat response until their condition clears, so the daemon must treat
+// them as idempotent.
 const (
 	CmdRefreshRuntimes = "refresh_runtimes"
 	CmdUpdateAvailable = "update_available"

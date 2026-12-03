@@ -20,7 +20,30 @@
 //     branch or stored under a hidden leftovers ref, and on failure the
 //     worktree stays in place. New files that look like secrets, and changes
 //     over the snapshot limits, are never auto-committed: they go to the
-//     leftovers ref, which stays local.
+//     leftovers ref, which stays local;
+//   - a branch that no longer contains its baseline is flagged
+//     (Result.BaselineLost) instead of being reported as plain work: see
+//     "Baseline lost" below;
+//   - a stale registration of one of our worktrees (its directory deleted by
+//     hand) is dropped by Prepare when it blocks the run's directory or
+//     branch. Only registrations carrying our marker and not locked are
+//     dropped; "git worktree prune" never runs, so the user's own stale
+//     worktrees stay registered.
+//
+// # Baseline lost
+//
+// The agent's work is baseline..branch, and the baseline may be a snapshot
+// of the developer's uncommitted edits. If the agent resets, rebases or
+// squashes the branch so that the baseline is no longer an ancestor of its
+// head, delivering the branch would silently revert those edits. Finalize
+// then sets Result.BaselineLost (HasWork still says whether the head moved),
+// saves the head under RefLeftovers+branch+"/"+key+"-baseline-lost"
+// (Result.BaselineLostRef) and does not fail. The daemon must not report the
+// branch as deliverable work: it should fail the run with failure_reason
+// workspace_error, using the message of Result.BaselineErr (which matches
+// ErrBaselineLost and ErrWorkspace). A later run continuing the branch keeps
+// the same pinned baseline, so it keeps being reported as lost until the
+// branch contains it again.
 //
 // Lesson 18 (remote set-head --auto) concerns the repo cache of the managed
 // clone mode and is not applied here: local mode never fetches.
@@ -275,6 +298,45 @@ func (m *Manager) worktrees(ctx context.Context, dir string) ([]wtEntry, error) 
 	return list, nil
 }
 
+// dropStale removes the registration of our own worktrees whose directory
+// was deleted by hand, when they sit at dir or hold branchRef: otherwise the
+// branch would stay "checked out" forever. A registration is dropped only if
+// its .git file is gone, it is not locked and it carries our marker; the
+// main worktree and everything else are left alone (no global prune). The
+// remaining entries are returned.
+func (m *Manager) dropStale(commonDir string, wts []wtEntry, dir, branchRef string) ([]wtEntry, error) {
+	kept := make([]wtEntry, 0, len(wts))
+	for i, w := range wts {
+		if i == 0 || (w.path != dir && w.branch != branchRef) {
+			kept = append(kept, w)
+			continue
+		}
+		// Gone as git sees it: no .git file (the directory itself may have
+		// been recreated empty).
+		if _, err := os.Lstat(filepath.Join(w.path, ".git")); !errors.Is(err, fs.ErrNotExist) {
+			kept = append(kept, w)
+			continue
+		}
+		admin, err := adminDir(commonDir, w.path)
+		if err != nil {
+			return nil, err
+		}
+		if admin == "" || exists(filepath.Join(admin, "locked")) || !exists(filepath.Join(admin, MarkerFile)) {
+			kept = append(kept, w)
+			continue
+		}
+		if err := os.RemoveAll(admin); err != nil {
+			return nil, err
+		}
+	}
+	return kept, nil
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
 func isEmptyDir(p string) (exists, empty bool, err error) {
 	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -332,6 +394,9 @@ func (m *Manager) prepare(ctx context.Context, req PrepareRequest) (*Prepared, e
 	}
 	wts, err := m.worktrees(ctx, r.top)
 	if err != nil {
+		return nil, err
+	}
+	if wts, err = m.dropStale(r.commonDir, wts, dir, branchRef); err != nil {
 		return nil, err
 	}
 	var atDir, holder *wtEntry
@@ -682,6 +747,33 @@ type Result struct {
 	OverLimitReason string
 	// HeadOnBranch is false if the agent switched or detached HEAD.
 	HeadOnBranch bool
+	// BaselineLost is set when Head does not contain Baseline: the branch was
+	// reset, rebased or squashed away from it, so it must not be delivered
+	// as work (see the package doc). BaselineLostRef pins Head.
+	BaselineLost    bool
+	BaselineLostRef string
+}
+
+// Deliverable reports whether the branch can be reported as the run's work:
+// it moved past the baseline and still contains it.
+func (r *Result) Deliverable() bool {
+	return r != nil && r.HasWork && !r.BaselineLost
+}
+
+// BaselineErr returns an error matching ErrBaselineLost (and ErrWorkspace)
+// when the baseline was lost, nil otherwise.
+func (r *Result) BaselineErr() error {
+	if r == nil || !r.BaselineLost {
+		return nil
+	}
+	return BaselineLostError(r.Branch, r.Baseline, r.Head, r.BaselineLostRef)
+}
+
+// BaselineLostError describes a branch rewritten away from its baseline.
+func BaselineLostError(branch, baseline, head, ref string) error {
+	return fmt.Errorf("%w: branch %s (head %s) was rewritten and no longer contains the starting state %s; "+
+		"delivering it would revert the developer's changes captured at the start. The head is saved in %s",
+		ErrBaselineLost, branch, head, baseline, ref)
 }
 
 // Finalize preserves the agent's uncommitted work. It never removes the
@@ -821,7 +913,39 @@ func (m *Manager) finalize(ctx context.Context, req FinalizeRequest) (*Result, e
 		return nil, err
 	}
 	res.HasWork = res.Head != "" && res.Head != res.Baseline
+	if res.HasWork && res.Baseline != "" {
+		if err := m.checkBaseline(ctx, dir, req, res); err != nil {
+			return res, errors.Join(idxErr, err)
+		}
+	}
 	return res, idxErr
+}
+
+// checkBaseline sets BaselineLost when the branch head no longer contains
+// the baseline, and pins the head under a leftovers ref of its own (the
+// uncommitted-work leftovers ref is never overwritten).
+func (m *Manager) checkBaseline(ctx context.Context, dir string, req FinalizeRequest, res *Result) error {
+	_, err := m.git.Run(ctx, dir, "merge-base", "--is-ancestor", res.Baseline, res.Head)
+	if err == nil {
+		return nil
+	}
+	if gitx.ExitCode(err) != 1 {
+		return err
+	}
+	res.BaselineLost = true
+	key := req.LeftoversKey
+	if key == "" {
+		key = time.Now().UTC().Format("20060102T150405.000Z")
+	}
+	ref := RefLeftovers + req.Branch + "/" + key + "-baseline-lost"
+	if _, err := m.git.Run(ctx, dir, "check-ref-format", ref); err != nil {
+		return fmt.Errorf("invalid leftovers key %q", key)
+	}
+	if _, err := m.git.Run(ctx, dir, "update-ref", "-m", "agentd: baseline lost", ref, res.Head); err != nil {
+		return err
+	}
+	res.BaselineLostRef = ref
+	return nil
 }
 
 // saveLeftovers stores tree as a child of parent under the leftovers ref.

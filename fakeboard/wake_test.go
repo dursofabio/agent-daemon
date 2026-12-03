@@ -307,3 +307,55 @@ func TestWakeServerCloseEndsStreams(t *testing.T) {
 		t.Fatalf("connections after close: %d", n)
 	}
 }
+
+// README §9.3: a terminal transition that unblocks queued work for the
+// daemon (here the agent concurrency of 1) sends run.available; one that
+// unblocks nothing does not.
+func TestWakeAfterTerminalTransitionUnblocks(t *testing.T) {
+	e, agentID, rtID := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := e.openSSE(ctx, e.daemonID, e.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	s := &sseStream{resp: resp, sc: bufio.NewScanner(resp.Body)}
+	if ev, _ := s.nextEvent(t); ev != arp.WakeReady {
+		t.Fatalf("first event %q", ev)
+	}
+	sentinel := func() {
+		t.Helper()
+		e.srv.Wake(e.daemonID, arp.WakeMessage{Event: "test.sentinel"})
+		if ev, data := s.nextEvent(t); ev != "test.sentinel" {
+			t.Fatalf("unexpected wake before the sentinel: %q %q", ev, data)
+		}
+	}
+	expectRunAvailable := func() {
+		t.Helper()
+		ev, data := s.nextEvent(t)
+		var rad arp.RunAvailableData
+		if ev != arp.WakeRunAvailable || json.Unmarshal([]byte(data), &rad) != nil || rad.RuntimeID != rtID {
+			t.Fatalf("want run.available for %s, got %q %q", rtID, ev, data)
+		}
+	}
+
+	a := running(e, agentID, rtID, "s1")
+	expectRunAvailable() // enqueue of s1
+	e.srv.Enqueue(fakeboard.RunSpec{AgentID: agentID, Subject: subject("s2")})
+	expectRunAvailable() // enqueue of s2, blocked by the agent concurrency
+	if len(e.claim(1)) != 0 {
+		t.Fatal("s2 claimable while s1 runs")
+	}
+	e.must(200, "POST", arp.PathComplete(a.Run.ID), e.token, arp.CompleteRequest{DispatchToken: a.Run.DispatchToken}, nil)
+	expectRunAvailable() // s1 terminal unblocks s2
+	sentinel()
+
+	b := e.claim(1)
+	if len(b) != 1 {
+		t.Fatal("s2 not claimable after s1 ended")
+	}
+	e.start(b[0], rtID)
+	e.must(200, "POST", arp.PathComplete(b[0].Run.ID), e.token, arp.CompleteRequest{DispatchToken: b[0].Run.DispatchToken}, nil)
+	sentinel() // nothing queued: no wake
+}

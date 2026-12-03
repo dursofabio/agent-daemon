@@ -61,7 +61,7 @@ func TestWakeDataIsObject(t *testing.T) {
 
 func TestConfigDefaults(t *testing.T) {
 	c := Config{ClaimPollS: 1}.WithDefaults()
-	if c.ClaimPollS != 1 || c.HeartbeatIntervalS != 15 || c.Wake.KeepaliveS != 25 {
+	if c.ClaimPollS != 1 || c.HeartbeatIntervalS != 15 || c.Wake.KeepaliveS != 25 || c.PrepareMaxS != 600 {
 		t.Fatalf("unexpected %+v", c)
 	}
 }

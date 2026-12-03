@@ -133,7 +133,10 @@ func TestPairExchangeHasNoBearerAndAdoptsToken(t *testing.T) {
 	}
 }
 
-func TestRenewTokenRotation(t *testing.T) {
+// README §4.3: v1 does not rotate on renew. A server that sends a new value
+// anyway is ignored: the client keeps the old token and does not hand the
+// new one to the caller (who could persist it).
+func TestRenewTokenNeverRotates(t *testing.T) {
 	var rotated atomic.Bool
 	srv := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
 		if rotated.Load() {
@@ -143,12 +146,18 @@ func TestRenewTokenRotation(t *testing.T) {
 		writeJSON(w, 200, map[string]any{"expires_at": "2027-03-01T00:00:00.000Z"})
 	})
 	c := newTestClient(t, srv.URL, nil)
-	if _, err := c.RenewToken(context.Background()); err != nil || c.Token() != testToken {
-		t.Fatalf("unrotated renew changed token: %v %q", err, c.Token())
+	tok, err := c.RenewToken(context.Background())
+	if err != nil || c.Token() != testToken || tok.ExpiresAt.IsZero() {
+		t.Fatalf("plain renew: %+v %v %q", tok, err, c.Token())
 	}
 	rotated.Store(true)
-	if _, err := c.RenewToken(context.Background()); err != nil || c.Token() != "dvt_rotated123456789" {
-		t.Fatalf("rotation not adopted: %v %q", err, c.Token())
+	tok, err = c.RenewToken(context.Background())
+	if err != nil || c.Token() != testToken || tok.Value != "" || tok.ExpiresAt.IsZero() {
+		t.Fatalf("rotation must be ignored: %+v %v %q", tok, err, c.Token())
+	}
+	reqs := srv.Requests()
+	if got := reqs[len(reqs)-1].Header.Get("Authorization"); got != "Bearer "+testToken {
+		t.Errorf("authorization %q", got)
 	}
 }
 
@@ -188,15 +197,60 @@ func TestNonJSONErrorBody(t *testing.T) {
 	if KindOf(err) != KindTransient || !IsRetryable(err) {
 		t.Errorf("502 must be transient, got %v", KindOf(err))
 	}
-	// A JSON content type with a garbage body is still handled.
+	// A 404 whose problem body is broken is not an ARP answer: transient.
 	srv2 := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", arp.ProblemContentType)
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("{oops"))
 	})
 	c2 := newTestClient(t, srv2.URL, nil)
-	if _, err := c2.Status(context.Background(), "r"); !IsNotFound(err) {
-		t.Errorf("404 with broken body: %v", err)
+	if _, err := c2.Status(context.Background(), "r"); IsNotFound(err) || !IsRetryable(err) || IsPermanent(err) {
+		t.Errorf("404 with broken body must be transient: %v (%v)", err, KindOf(err))
+	}
+}
+
+// Only an ARP problem document makes a 404 or a 401 destructive. Bare ones
+// (a proxy, a misrouted request, a deploy window) are transient.
+func TestBare404And401AreTransient(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		ctype  string
+		body   string
+		want   Kind
+	}{
+		{"404 not_found", 404, arp.ProblemContentType, `{"type":"about:blank","title":"x","status":404,"code":"not_found"}`, KindNotFound},
+		{"404 html", 404, "text/html", "<h1>Not Found</h1>", KindTransient},
+		{"404 empty", 404, "", "", KindTransient},
+		{"404 problem other code", 404, arp.ProblemContentType, `{"title":"no route","status":404}`, KindTransient},
+		{"401 token_invalid", 401, arp.ProblemContentType, `{"title":"x","status":401,"code":"token_invalid"}`, KindUnauthorized},
+		{"401 token_expired json", 401, "application/json", `{"title":"x","status":401,"code":"token_expired"}`, KindUnauthorized},
+		{"401 bare", 401, "text/plain", "Unauthorized", KindTransient},
+		{"401 problem other code", 401, arp.ProblemContentType, `{"title":"login","status":401,"code":"sso_required"}`, KindTransient},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newRecorder(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.ctype != "" {
+					w.Header().Set("Content-Type", tc.ctype)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			var hook int
+			c := newTestClient(t, srv.URL, func(o *Options) { o.OnUnauthorized = func(error) { hook++ } })
+			_, err := c.Heartbeat(context.Background(), arp.HeartbeatRequest{})
+			if got := KindOf(err); got != tc.want {
+				t.Fatalf("kind %v, want %v (%v)", got, tc.want, err)
+			}
+			transient := tc.want == KindTransient
+			if IsRetryable(err) != transient || IsPermanent(err) == transient || errors.Is(err, ErrTransient) != transient {
+				t.Errorf("retryable=%v permanent=%v ErrTransient=%v", IsRetryable(err), IsPermanent(err), errors.Is(err, ErrTransient))
+			}
+			if wantHook := tc.want == KindUnauthorized; (hook == 1) != wantHook || hook > 1 {
+				t.Errorf("OnUnauthorized called %d times", hook)
+			}
+		})
 	}
 }
 
@@ -244,6 +298,9 @@ func TestKindOfStatus(t *testing.T) {
 		{403, arp.CodeRuntimeNotOwned, KindForbidden},
 		{403, arp.CodeForbidden, KindForbidden},
 		{404, arp.CodeNotFound, KindNotFound},
+		{404, "", KindTransient},
+		{401, "", KindTransient},
+		{401, arp.CodeTokenInvalid, KindUnauthorized},
 		{408, "", KindTransient},
 		{409, arp.CodeStaleDispatch, KindStaleDispatch},
 		{409, arp.CodeInvalidTransition, KindInvalidTransition},

@@ -11,6 +11,7 @@ package claude
 //	AGENTD_FAKE_ARGS_LOG    file receiving argv, one per line
 //	AGENTD_FAKE_STDIN_LOG   file receiving every stdin line
 //	AGENTD_FAKE_PID         (spawn) file receiving the grandchild pid
+//	AGENTD_FAKE_ENV_LOG     file receiving the environment, one per line
 
 import (
 	"bufio"
@@ -36,6 +37,9 @@ func runFake() int {
 	exitCode, _ := strconv.Atoi(os.Getenv("AGENTD_FAKE_EXIT"))
 	if p := os.Getenv("AGENTD_FAKE_ARGS_LOG"); p != "" {
 		_ = os.WriteFile(p, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
+	}
+	if p := os.Getenv("AGENTD_FAKE_ENV_LOG"); p != "" {
+		_ = os.WriteFile(p, []byte(strings.Join(os.Environ(), "\n")), 0o600)
 	}
 	var stdinLog *os.File
 	if p := os.Getenv("AGENTD_FAKE_STDIN_LOG"); p != "" {

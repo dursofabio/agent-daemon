@@ -869,3 +869,162 @@ func TestConcurrentPrepares(t *testing.T) {
 		t.Fatal("user state changed")
 	}
 }
+
+// ---- baseline lost ----
+
+// dirtyFixture is a fixture whose developer has uncommitted edits, so the
+// baseline is a snapshot commit on top of their HEAD.
+func dirtyFixture(t *testing.T, name, branch string) (*fixture, *Prepared) {
+	t.Helper()
+	f := newFixture(t)
+	write(t, filepath.Join(f.repo, "a.txt"), "developer edit\n")
+	p := mustPrepare(t, f, f.req(name, branch))
+	if p.Snapshot == "" || p.Snapshot == git(t, f.repo, "rev-parse", "HEAD") {
+		t.Fatalf("precondition: snapshot %q should differ from the user's HEAD", p.Snapshot)
+	}
+	return f, p
+}
+
+func assertBaselineLost(t *testing.T, f *fixture, res *Result, wantRef string) {
+	t.Helper()
+	if !res.BaselineLost || !res.HasWork || res.Deliverable() || res.BaselineLostRef != wantRef {
+		t.Fatalf("%+v", res)
+	}
+	if got := git(t, f.repo, "rev-parse", res.BaselineLostRef); got != res.Head {
+		t.Fatalf("baseline-lost ref = %s, want head %s", got, res.Head)
+	}
+	err := res.BaselineErr()
+	if !errors.Is(err, ErrBaselineLost) || !errors.Is(err, ErrWorkspace) || !strings.Contains(err.Error(), wantRef) {
+		t.Fatalf("BaselineErr = %v", err)
+	}
+	// The baseline is still pinned: the developer's edits are recoverable.
+	if got := git(t, f.repo, "show", res.Baseline+":a.txt"); got != "developer edit" {
+		t.Fatalf("baseline a.txt = %q", got)
+	}
+}
+
+func TestFinalizeBaselineLostAfterReset(t *testing.T) {
+	t.Parallel()
+	f, p := dirtyFixture(t, "rs", "agent/rs")
+	// The agent resets below the snapshot, dropping the developer's edit,
+	// and commits on top.
+	git(t, p.Dir, "reset", "-q", "--hard", "HEAD~1")
+	write(t, filepath.Join(p.Dir, "b.txt"), "agent\n")
+	git(t, p.Dir, "commit", "-q", "-am", "agent work")
+	write(t, filepath.Join(p.Dir, "wip.txt"), "uncommitted\n")
+	res, err := f.m.Finalize(bg, FinalizeRequest{Dir: p.Dir, Branch: "agent/rs", LeftoversKey: "run-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertBaselineLost(t, f, res, RefLeftovers+"agent/rs/run-1-baseline-lost")
+	// The uncommitted-work leftovers keep their own ref.
+	if res.LeftoversRef != RefLeftovers+"agent/rs/run-1" || git(t, f.repo, "show", res.LeftoversRef+":wip.txt") != "uncommitted" {
+		t.Fatalf("leftovers: %+v", res)
+	}
+}
+
+func TestFinalizeBaselineLostAfterRebase(t *testing.T) {
+	t.Parallel()
+	f, p := dirtyFixture(t, "rb", "agent/rb")
+	write(t, filepath.Join(p.Dir, "b.txt"), "agent\n")
+	git(t, p.Dir, "commit", "-q", "-am", "agent work")
+	// Rebase the agent's commit onto the user's HEAD, dropping the snapshot.
+	git(t, p.Dir, "rebase", "-q", "--onto", p.Snapshot+"^", p.Snapshot)
+	res, err := f.m.Finalize(bg, FinalizeRequest{Dir: p.Dir, Branch: "agent/rb", AutoCommit: true, LeftoversKey: "run-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertBaselineLost(t, f, res, RefLeftovers+"agent/rb/run-2-baseline-lost")
+	if got := git(t, f.repo, "show", res.Head+":a.txt"); got != "a1" {
+		t.Fatalf("precondition: the rebased branch should revert the edit, a.txt = %q", got)
+	}
+}
+
+func TestFinalizeBaselineKept(t *testing.T) {
+	t.Parallel()
+	f, p := dirtyFixture(t, "ok", "agent/ok")
+	// No work: not deliverable, not lost.
+	res, err := f.m.Finalize(bg, FinalizeRequest{Dir: p.Dir, Branch: "agent/ok", LeftoversKey: "r0"})
+	if err != nil || res.HasWork || res.BaselineLost || res.Deliverable() || res.BaselineErr() != nil {
+		t.Fatalf("%+v %v", res, err)
+	}
+	// Commits on top of the baseline: deliverable.
+	write(t, filepath.Join(p.Dir, "b.txt"), "agent\n")
+	git(t, p.Dir, "commit", "-q", "-am", "agent work")
+	write(t, filepath.Join(p.Dir, "c.txt"), "more\n")
+	res, err = f.m.Finalize(bg, FinalizeRequest{Dir: p.Dir, Branch: "agent/ok", AutoCommit: true, LeftoversKey: "r1"})
+	if err != nil || !res.HasWork || res.BaselineLost || res.BaselineLostRef != "" || !res.Deliverable() || res.BaselineErr() != nil {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if refs := git(t, f.repo, "for-each-ref", "--format=%(refname)", RefLeftovers); refs != "" {
+		t.Fatalf("unexpected leftovers refs: %s", refs)
+	}
+}
+
+// ---- stale registrations ----
+
+// rawFixture is like newFixture but with the temp root as given by the test
+// framework, not canonicalized (on macOS /var is a symlink to /private/var):
+// a deleted worktree must still be recognized.
+func rawFixture(t *testing.T) *fixture {
+	t.Helper()
+	root := t.TempDir()
+	f := &fixture{root: root, repo: filepath.Join(root, "repo"), wts: filepath.Join(root, "wt"), m: newManager(Config{})}
+	for _, d := range []string{f.repo, f.wts} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(t, f.repo, "init", "-q", "-b", "main")
+	write(t, filepath.Join(f.repo, "a.txt"), "a1\n")
+	git(t, f.repo, "add", "-A")
+	git(t, f.repo, "commit", "-q", "-m", "init")
+	return f
+}
+
+func TestPrepareDropsOurStaleRegistration(t *testing.T) {
+	t.Parallel()
+	f := rawFixture(t)
+	userWt := filepath.Join(f.wts, "user")
+	git(t, f.repo, "worktree", "add", "-q", userWt, "-b", "user-branch")
+
+	// Same directory: the worktree was deleted by hand, then the run
+	// continues the branch in the same place.
+	r := f.req("same", "agent/same")
+	p := mustPrepare(t, f, r)
+	write(t, filepath.Join(p.Dir, "x.txt"), "x\n")
+	if _, err := f.m.Finalize(bg, FinalizeRequest{Dir: p.Dir, Branch: r.Branch, AutoCommit: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Other directory: deleted, and the branch is continued elsewhere.
+	o := f.req("first", "agent/moved")
+	po := mustPrepare(t, f, o)
+	for _, d := range []string{p.Dir, po.Dir, userWt} {
+		if err := os.RemoveAll(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r.Continue = true
+	p2, err := f.m.Prepare(bg, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Reused || !p2.Adopted || read(t, filepath.Join(p2.Dir, "x.txt")) != "x\n" {
+		t.Fatalf("same dir: %+v", p2)
+	}
+	o.Continue, o.Dir = true, filepath.Join(f.wts, "second")
+	if _, err := f.m.Prepare(bg, o); err != nil {
+		t.Fatalf("other dir: %v", err)
+	}
+
+	// The user's own stale worktree (no marker) is never unregistered, even
+	// when it sits where a run wants its worktree.
+	u := f.req("user", "agent/u")
+	if _, err := f.m.Prepare(bg, u); !errors.Is(err, ErrDirInUse) {
+		t.Fatalf("user stale worktree: %v", err)
+	}
+	if !strings.Contains(git(t, f.repo, "worktree", "list", "--porcelain"), "branch refs/heads/user-branch") {
+		t.Fatal("the user's stale worktree was unregistered")
+	}
+}
