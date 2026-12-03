@@ -156,9 +156,14 @@ type RunSpec struct {
 
 	Limits Limits
 
-	// MCPConfig is the provider's MCP config JSON. nil = no MCP servers at all
-	// (the agent never inherits the user's own MCP servers).
+	// MCPConfig is the provider's MCP config JSON, passed inline. nil (and no
+	// MCPConfigFile) = no MCP servers at all (the agent never inherits the
+	// user's own MCP servers). Inline config ends up in argv, visible in ps:
+	// use MCPConfigFile whenever the config carries a secret.
 	MCPConfig json.RawMessage
+	// MCPConfigFile is the path of a provider MCP config file (mode 0600,
+	// outside the workdir). When set it wins over MCPConfig.
+	MCPConfigFile string
 
 	// ExtraArgs are appended after filtering against the provider's blocklist.
 	ExtraArgs []string

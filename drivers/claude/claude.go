@@ -161,7 +161,11 @@ func buildArgs(spec drivers.RunSpec) ([]string, error) {
 		"--disallowedTools", "AskUserQuestion", // nobody is there to answer
 		"--strict-mcp-config", // never inherit the user's own MCP servers
 	}
-	if len(spec.MCPConfig) > 0 {
+	switch {
+	case spec.MCPConfigFile != "":
+		// A path keeps secrets (the run token in headers) out of argv.
+		args = append(args, "--mcp-config", spec.MCPConfigFile)
+	case len(spec.MCPConfig) > 0:
 		args = append(args, "--mcp-config", string(spec.MCPConfig))
 	}
 	if spec.Model != "" {

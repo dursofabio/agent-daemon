@@ -38,7 +38,7 @@ Il flusso completo, con diagrammi, è in [`docs/protocol-spec/flusso-arp.html`](
 | [`redact`](redact/redact.go) | Redazione dei segreti in testo e JSON prima dell'invio | ✅ |
 | [`fakeboard`](fakeboard/server.go), [`cmd/fakeboard`](cmd/fakeboard/main.go) | Server ARP finto in memoria, per i test e per provare il daemon in locale | ✅ |
 | [`conformance`](conformance/doc.go) | Test d'integrazione client ↔ fakeboard sui punti di conformità della specifica | ✅ |
-| `workspace` | Worktree, lock e file di istruzioni per ogni run | da fare |
+| [`workspace`](workspace/workspace.go) | Prepara e chiude la cartella di ogni run: worktree dal checkout locale con snapshot, brief, skill e MCP, finalizzazione e pulizia periodica | ✅ Unix |
 | `cmd/agentd` | Il daemon da installare | da fare |
 
 ## Uso del driver

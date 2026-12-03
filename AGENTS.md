@@ -23,7 +23,13 @@ Istruzioni per gli agenti di coding (e per le persone) che lavorano su questo re
 | `redact` | redazione dei segreti in testo e JSON | fatto |
 | `fakeboard`, `cmd/fakeboard` | server ARP finto in memoria con orologio iniettabile e `Sweep()` esplicito, per i test | fatto |
 | `conformance` | test d'integrazione `client` ↔ `fakeboard` sui punti di §14 della specifica | fatto |
-| `workspace` | worktree, lock, file di istruzioni, skill e MCP per ogni run | da fare |
+| `workspace` | `Manager`: `Startup` (recupero dopo un crash), `Prepare` e `Run.Finalize` per ogni run, `GC`. Compone i sottopackage qui sotto | fatto, solo Unix |
+| `workspace/gitx` | git da CLI tramite `drivers/process`: senza prompt, hook e firme, con timeout che uccide il gruppo | fatto |
+| `workspace/worktree` | snapshot del checkout locale con indice privato, worktree collegata, ref nascosti `refs/agentd/…`, adozione del branch solo con proprietario uguale, finalizzazione | fatto |
+| `workspace/layout` | cartelle delle run con path congelato, `.task_owner`, flock su `.task_lock` | fatto |
+| `workspace/inject` | brief fra marker e altri file con ripristino byte per byte, manifest per il recupero, skip-worktree | fatto |
+| `workspace/assets` | skill per digest (tar.gz sicuro) e config MCP in file 0600 | fatto |
+| `workspace/gc` | regole di pulizia (2 h, +24 h, 14 giorni, 72 h dopo un 404) | fatto |
 | `cmd/agentd` | il daemon da installare | da fare |
 
 ## Comandi
@@ -42,9 +48,11 @@ Requisiti: Go (versione in `go.mod`), macOS o Linux. La CI (`.github/workflows/c
 ## Convenzioni
 
 **Processi e driver**
-- **Solo `drivers/process` avvia processi.** Nessun altro package usa `os/exec` per lanciare CLI di agenti: serve il gruppo di processi per poterli fermare tutti (TERM, attesa del gruppo, KILL).
+- **Solo `drivers/process` avvia processi.** Nessun altro package usa `os/exec` per lanciare CLI di agenti o git (`workspace/gitx` passa da lì): serve il gruppo di processi per poterli fermare tutti (TERM, attesa del gruppo, KILL).
 - `Session.Events()` è **con perdite**: serve solo a UI e log. `Session.Wait()` è l'**unica** fonte di verità sull'esito e non deve dipendere da chi legge gli eventi.
 - **Mai `bypassPermissions`** (né gli equivalenti degli altri provider, come `danger-full-access` o `allow_always`). Ogni richiesta di permesso passa dall'hook `OnPermission`; senza policy si nega tutto.
+- **Mai toccare il checkout dello sviluppatore**: né indice, né HEAD, né branch, né stash, né file. Si lavora solo in worktree collegate e con indici privati; il lavoro dell'agente non si cancella mai, al massimo finisce in un ref `refs/agentd/leftovers/…`.
+- I segreti (token di run) non vanno mai in argv: si passano via file 0600 o variabile d'ambiente.
 - Un'uscita pulita senza evento di risultato è un fallimento; la risposta finale è solo il testo dopo l'ultimo tool call, e un output vuoto resta vuoto.
 
 **Test**

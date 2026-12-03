@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -481,5 +482,42 @@ func TestNonDefaultPermissionModeFailsClosed(t *testing.T) {
 	_, r := drain(t, s)
 	if r.Status != drivers.StatusFailed || !strings.Contains(r.Error, "acceptEdits") || r.Output != "" {
 		t.Fatalf("result %+v", r)
+	}
+}
+
+func TestMCPConfigFileIsPassedByPath(t *testing.T) {
+	const inline = `{"mcpServers":{"app":{"headers":{"Authorization":"Bearer secret"}}}}`
+	for _, tc := range []struct {
+		name string
+		spec drivers.RunSpec
+		want string
+	}{
+		{"file", drivers.RunSpec{MCPConfigFile: "/run/mcp.json"}, "/run/mcp.json"},
+		{"file wins over inline", drivers.RunSpec{MCPConfigFile: "/run/mcp.json", MCPConfig: []byte(inline)}, "/run/mcp.json"},
+		{"inline", drivers.RunSpec{MCPConfig: []byte(inline)}, inline},
+		{"none", drivers.RunSpec{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := buildArgs(tc.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, n := "", 0
+			for i, a := range args {
+				if a == "--mcp-config" {
+					n++
+					got = args[i+1]
+				}
+			}
+			if got != tc.want || (tc.want != "" && n != 1) {
+				t.Fatalf("--mcp-config = %q (x%d), want %q: %v", got, n, tc.want, args)
+			}
+			if !slices.Contains(args, "--strict-mcp-config") {
+				t.Fatalf("--strict-mcp-config missing: %v", args)
+			}
+			if tc.spec.MCPConfigFile != "" && strings.Contains(strings.Join(args, " "), "secret") {
+				t.Fatalf("inline secret leaked into argv: %v", args)
+			}
+		})
 	}
 }

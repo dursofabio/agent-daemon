@@ -31,6 +31,13 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
 - `redact`: redazione di chiavi, token, JWT, PEM, stringhe di connessione e `KEY=value` sensibili, in testo e JSON.
 - `fakeboard` e `cmd/fakeboard`: server ARP finto in memoria, con orologio iniettabile, sweeper esplicito, iniezione di guasti e sveglia SSE/WebSocket.
 - `conformance`: test d'integrazione fra client e fakeboard su tutti i punti di conformità della specifica.
+- `workspace` (Unix): preparazione e chiusura della cartella di ogni run.
+  - Worktree collegata creata da uno snapshot del checkout locale con indice privato, senza toccare indice, HEAD, branch e stash dello sviluppatore; ref nascosti contro il `git gc`; branch che prosegue solo se il proprietario coincide.
+  - Cartelle con path congelato alla prima run, proprietario e lock; recupero dopo un crash, con il lavoro salvato in un ref di residui.
+  - Brief fra marker in `CLAUDE.md`/`AGENTS.md` con ripristino byte per byte; skill scaricate per digest ed estratte in modo sicuro; config MCP in un file 0600 con il token di run solo negli header.
+  - Finalizzazione a ogni uscita: i file iniettati non arrivano mai sul branch, anche se l'agente li committa.
+  - Pulizia periodica che non tocca mai il checkout dello sviluppatore né cartelle con proprietario vivo.
+- `drivers`: `RunSpec.MCPConfigFile`; il driver Claude passa a `--mcp-config` il path del file invece del JSON, così il token non finisce in argv.
 
 ### Modificato
 - ARP (bozza 0.2, OpenAPI `1.0.0-draft.2`) e documentazione resi agnostici rispetto al server: nessun framework, database o servizio realtime imposto. Il lato server è descritto come insieme di requisiti (claim atomico, sweeper, idempotenza).
