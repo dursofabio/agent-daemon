@@ -80,3 +80,7 @@ I test del driver riproducono trascrizioni registrate dal CLI reale ([`drivers/c
 - [Flusso visuale](docs/protocol-spec/flusso-arp.html)
 - [Architettura delle librerie](docs/ARCHITETTURA-librerie.md)
 - [Changelog](CHANGELOG.md)
+
+## Licenza
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): uso consentito solo per scopi non commerciali (studio, ricerca, progetti personali). Per qualsiasi uso commerciale serve un accordo scritto con l'autore.

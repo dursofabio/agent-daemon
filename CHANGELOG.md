@@ -7,6 +7,7 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
 ## [Unreleased]
 
 ### Aggiunto
+- Licenza PolyForm Noncommercial 1.0.0: solo uso non commerciale.
 - Specifica **ARP v1** (Agent Run Protocol) fra daemon e server: stati delle run, fencing con `dispatch_token`, outbox, token di dispositivo e di run, capability. Versione OpenAPI 3.1 e spiegazione visuale del flusso.
 - Documento di architettura delle librerie (driver, workspace, client, pacchetto server).
 - `drivers`: contratto comune agli agenti, con eventi normalizzati, esito autorevole, hook unico dei permessi e registry.

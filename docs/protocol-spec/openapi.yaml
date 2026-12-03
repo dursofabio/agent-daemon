@@ -3,8 +3,8 @@ info:
   title: Agent Run Protocol (ARP)
   version: 1.0.0-draft.1
   license:
-    name: TBD (placeholder - publication and license still to be decided)
-    identifier: LicenseRef-TBD
+    name: PolyForm Noncommercial License 1.0.0
+    identifier: PolyForm-Noncommercial-1.0.0
   description: |
     Contract between a laptop daemon that drives AI coding-agent CLIs and the server
     (`laravel-agent-runs`). Normative rules live in README.md; this file defines shapes.

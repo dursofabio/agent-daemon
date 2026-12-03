@@ -370,4 +370,4 @@ Proposta:
 1. **Go o TypeScript** per daemon e librerie. Consiglio Go.
 2. **Policy dei permessi:** quanto restringere per default.
 3. **PostgreSQL** per il server: sì o no.
-4. **Dove pubblicare le librerie:** monorepo con moduli separati, licenza interna o open source.
+4. **Dove pubblicare le librerie:** monorepo con moduli separati. Licenza decisa: PolyForm Noncommercial 1.0.0.
