@@ -33,9 +33,12 @@ Il flusso completo, con diagrammi, è in [`docs/protocol-spec/flusso-arp.html`](
 | [`drivers/process`](drivers/process/process_unix.go) | Avvio e arresto dei processi: gruppo di processi, stdin asincrono, righe fino a 32 MiB | ✅ Unix |
 | [`drivers/claude`](drivers/claude/claude.go) | Driver per Claude Code (protocollo stream-json) | ✅ |
 | `drivers/codex`, `drivers/acp` | Driver per Codex e per gli agenti ACP | da fare |
+| [`arp`](arp/arp.go) | Tipi del protocollo ARP v1 condivisi da client e server: date, path, errori | ✅ |
+| [`client`](client/doc.go) | Client ARP: registrazione, heartbeat, claim, eventi a batch, outbox durevole, sveglia SSE/WebSocket | ✅ |
+| [`redact`](redact/redact.go) | Redazione dei segreti in testo e JSON prima dell'invio | ✅ |
+| [`fakeboard`](fakeboard/server.go), [`cmd/fakeboard`](cmd/fakeboard/main.go) | Server ARP finto in memoria, per i test e per provare il daemon in locale | ✅ |
+| [`conformance`](conformance/doc.go) | Test d'integrazione client ↔ fakeboard sui punti di conformità della specifica | ✅ |
 | `workspace` | Worktree, lock e file di istruzioni per ogni run | da fare |
-| `client` | Client ARP: registrazione, heartbeat, claim, eventi, outbox | da fare |
-| `cmd/fakeboard` | Server ARP finto in memoria, per i test | da fare |
 | `cmd/agentd` | Il daemon da installare | da fare |
 
 ## Uso del driver

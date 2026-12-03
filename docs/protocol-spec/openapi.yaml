@@ -59,6 +59,9 @@ paths:
       operationId: renewToken
       tags: [pairing]
       summary: Ask the server to extend the device token if close to expiry
+      parameters:
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       responses:
         '200':
           description: Current (possibly extended) token metadata; value returned only if rotated
@@ -72,6 +75,9 @@ paths:
       operationId: revokeToken
       tags: [pairing]
       summary: Revoke the calling device token (logout)
+      parameters:
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       responses:
         '204': { description: Revoked }
 
@@ -178,6 +184,8 @@ paths:
       summary: Fail (runtime_recovery) all dispatched/running runs of this daemon except pending_terminal_run_ids. Call once per process start, AFTER outbox replay.
       parameters:
         - $ref: '#/components/parameters/DaemonId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody:
         required: true
         content:
@@ -209,6 +217,8 @@ paths:
       tags: [daemon]
       parameters:
         - $ref: '#/components/parameters/DaemonId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       responses:
         '204': { description: Runtimes marked offline }
 
@@ -220,6 +230,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/DaemonId'
         - $ref: '#/components/parameters/ArpCapabilities'
+        - $ref: '#/components/parameters/ArpClient'
       requestBody:
         required: true
         content:
@@ -252,7 +263,10 @@ paths:
       operationId: renewPrepareLease
       summary: 'Extend the prepare lease while the workspace is being prepared'
       tags: [runs]
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody: { $ref: '#/components/requestBodies/Fenced' }
       responses:
         '200':
@@ -273,6 +287,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/RunId'
         - $ref: '#/components/parameters/ArpCapabilities'
+        - $ref: '#/components/parameters/ArpClient'
       requestBody:
         required: true
         content:
@@ -283,6 +298,10 @@ paths:
               properties:
                 dispatch_token: { type: string }
                 runtime_id: { $ref: '#/components/schemas/Uuid' }
+                capabilities:
+                  type: array
+                  items: { type: string }
+                  description: Same values as the ARP-Capabilities header (README §6.4)
       responses:
         '200': { description: Running }
         '409': { $ref: '#/components/responses/Problem' }
@@ -292,7 +311,10 @@ paths:
       operationId: getRunStatus
       tags: [runs]
       summary: Cancellation poll (every status_poll_s). 404 = stop immediately.
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       responses:
         '200':
           description: Current status
@@ -311,7 +333,10 @@ paths:
       operationId: appendRunEvents
       tags: [runs]
       summary: Append a batch of normalized events (≤500 events, ≤1 MiB). Idempotent per (run, seq).
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody:
         required: true
         content:
@@ -366,7 +391,10 @@ paths:
       operationId: putRunUsage
       tags: [runs]
       summary: Cumulative usage snapshot; overwrites per (run, provider, model)
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody:
         required: true
         content:
@@ -388,7 +416,10 @@ paths:
       operationId: pinRunSession
       tags: [runs]
       summary: Pin the provider session id as early as it is known
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody:
         required: true
         content:
@@ -408,7 +439,10 @@ paths:
       operationId: completeRun
       tags: [runs]
       summary: Terminal success. Idempotent (already terminal → 200 with current state).
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody:
         required: true
         content:
@@ -435,7 +469,10 @@ paths:
       operationId: failRun
       summary: 'Terminal failure. Idempotent (already terminal → 200 with current state).'
       tags: [runs]
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody:
         required: true
         content:
@@ -459,7 +496,10 @@ paths:
       operationId: ackRunCancel
       summary: 'Confirm cancellation after stopping the agent. Idempotent.'
       tags: [runs]
-      parameters: [ { $ref: '#/components/parameters/RunId' } ]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       requestBody:
         required: true
         content:
@@ -640,7 +680,7 @@ components:
         detail: { type: string }
         code:
           type: string
-          enum: [invalid_request, token_invalid, token_expired, runtime_not_owned, not_found,
+          enum: [invalid_request, token_invalid, token_expired, forbidden, runtime_not_owned, not_found,
                  stale_dispatch, invalid_transition, capability_required, rate_limited]
 
     DeviceToken:
@@ -824,6 +864,7 @@ components:
         status: { type: string, enum: [ok, error] }
         code: { type: string }
         message: { type: string }
+        detail: { type: string, description: 'error events only' }
         level: { type: string, enum: [debug, info, warn, error] }
         request: { type: object }
         decision: { type: string, enum: [allow, deny] }

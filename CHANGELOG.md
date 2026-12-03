@@ -22,8 +22,28 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
 - CI su GitHub Actions: gofmt, `go vet`, `go test -race` su Linux e macOS, golangci-lint, lint dell'OpenAPI.
 - ARP: canale di sveglia con formato proprio su due trasporti, `wake.sse` e `wake.websocket`, sull'endpoint `GET /daemons/{id}/wake` autenticato con il device token. Nuovo parametro `wake.keepalive_s`.
 
+- `arp`: tipi del protocollo condivisi da client e server, con date in RFC 3339 al millisecondo in UTC, helper dei path, errori RFC 9457 e array obbligatori mai `null`.
+- `client`: client ARP del daemon.
+  - Chiamate tipizzate per tutti gli endpoint, con header ARP e classificazione degli errori secondo la tabella della specifica.
+  - Batcher degli eventi (`seq`, limiti di 500 eventi e 1 MiB, troncamento a 64 KiB, redazione) e invio di uso dei token e sessione.
+  - Outbox durevole (file 0600, fsync, rename atomico) con replay prima di `recover-orphans`, quarantena e `fail` sintetico.
+  - Canale di sveglia su SSE e WebSocket con watchdog del keepalive e backoff con jitter.
+- `redact`: redazione di chiavi, token, JWT, PEM, stringhe di connessione e `KEY=value` sensibili, in testo e JSON.
+- `fakeboard` e `cmd/fakeboard`: server ARP finto in memoria, con orologio iniettabile, sweeper esplicito, iniezione di guasti e sveglia SSE/WebSocket.
+- `conformance`: test d'integrazione fra client e fakeboard su tutti i punti di conformità della specifica.
+
 ### Modificato
 - ARP (bozza 0.2, OpenAPI `1.0.0-draft.2`) e documentazione resi agnostici rispetto al server: nessun framework, database o servizio realtime imposto. Il lato server è descritto come insieme di requisiti (claim atomico, sweeper, idempotenza).
+- ARP, chiarimenti emersi dall'implementazione:
+  - nuovo codice d'errore `forbidden` (403);
+  - campo `detail` negli eventi `error`;
+  - `capabilities` nel corpo di `start`;
+  - header ARP dichiarati su tutti gli endpoint del daemon;
+  - tipi di evento sconosciuti scartati senza errore;
+  - `fail` sintetico per un `complete` in quarantena, con 401 e 403 che non contano come rifiuti;
+  - `dispatch_token` ammesso nell'outbox;
+  - keepalive WebSocket che conta anche ping e pong;
+  - branch che prosegue anche con sessione avvelenata.
 
 ### Rimosso
 - ARP: la precedente capability di sveglia, legata a un protocollo realtime esterno, insieme a `wake.none` e all'endpoint `POST /wake/auth`. Senza capability `wake.*` il daemon usa solo il polling.

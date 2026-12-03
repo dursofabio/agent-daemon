@@ -215,7 +215,7 @@ Proposta:
 |---|---|
 | Registrazione | `register` con `daemon_id` persistente (UUIDv7 su file 0600) e runtime rilevati (provider, versione). Header `ARP-Capabilities` |
 | Heartbeat | ogni 15 s. La risposta porta comandi pendenti e `server_capabilities` |
-| Claim | **batch** (`runtime_ids`, `max_tasks`), **solo con slot già occupato**: un task assegnato non resta mai in `dispatched` senza capacità. Poll ogni 30 s, immediato su `run.available` |
+| Claim | **batch** (`runtime_ids`, `max_runs`), **solo con slot già occupato**: un task assegnato non resta mai in `dispatched` senza capacità. Poll ogni 30 s, immediato su `run.available` |
 | Preparazione | lease rinnovabile ogni 15 s (lato server dura 45 s) mentre si prepara la worktree |
 | Start | `start` con `runtime_id` + `dispatch_token` come **fencing token**: 409 = claim perso, si scarta tutto in silenzio |
 | Eventi | batch ogni 150–500 ms, `seq` per run assegnato dal daemon, timestamp al momento dell'osservazione, input dei tool **redatti sul daemon**. Batch persi = buchi nei `seq` tollerati dal server |
@@ -293,7 +293,7 @@ Questa sezione descrive cosa deve garantire **qualsiasi** server che implementa 
 - uso dei token in upsert su `(run, provider, model)`.
 
 **Tempo reale:**
-- verso le interfacce (browser o altro): canale a scelta del server, fuori da ARP. Alla riconnessione si recupera con `GET runs/{id}/events?since=`;
+- verso le interfacce (browser o altro): canale a scelta del server, fuori da ARP. Alla riconnessione si recupera con `GET runs/{id}/events?after_seq=`;
 - verso i daemon: solo il canale di sveglia di ARP (spec §9, `wake.sse` e/o `wake.websocket`), senza contenuto.
 
 **Cosa fornisce l'app ospite** (resta fuori dalla parte ARP del server):

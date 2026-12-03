@@ -18,9 +18,12 @@ Istruzioni per gli agenti di coding (e per le persone) che lavorano su questo re
 | `drivers/process` | avvio e arresto dei processi (gruppi di processi, stdin asincrono, righe fino a 32 MiB), solo Unix | fatto |
 | `drivers/claude` | driver Claude Code via stream-json | fatto |
 | `drivers/codex`, `drivers/acp` | driver Codex app-server e ACP generico | da fare |
+| `arp` | tipi del protocollo condivisi da client e server: `arp.Time` (RFC 3339 ms UTC), helper dei path, `Problem`, array obbligatori mai `null` | fatto |
+| `client` | client ARP: chiamate tipizzate, classificazione degli errori, batcher degli eventi, outbox durevole, sveglia SSE/WebSocket | fatto |
+| `redact` | redazione dei segreti in testo e JSON | fatto |
+| `fakeboard`, `cmd/fakeboard` | server ARP finto in memoria con orologio iniettabile e `Sweep()` esplicito, per i test | fatto |
+| `conformance` | test d'integrazione `client` ↔ `fakeboard` sui punti di §14 della specifica | fatto |
 | `workspace` | worktree, lock, file di istruzioni, skill e MCP per ogni run | da fare |
-| `client` | client ARP: registrazione, heartbeat, claim, eventi, outbox, sveglia | da fare |
-| `cmd/fakeboard` | server ARP finto in memoria, per i test | da fare |
 | `cmd/agentd` | il daemon da installare | da fare |
 
 ## Comandi
@@ -53,6 +56,8 @@ Requisiti: Go (versione in `go.mod`), macOS o Linux. La CI (`.github/workflows/c
 **Protocollo**
 - Una modifica al contratto ARP va fatta in **entrambi** i file della specifica (README e `openapi.yaml`), mantenendo la compatibilità additiva descritta in §10. Una rottura richiede `/api/arp/v2`.
 - HTTP è la verità: il canale di sveglia porta solo segnali senza contenuto, e il claim non passa mai da lì.
+- I path degli endpoint si costruiscono **solo** con gli helper di `arp` (`arp.PathClaim(id)`…); le date sono `arp.Time`.
+- Il `fakeboard` segue la specifica alla lettera: se un test d'integrazione fallisce, si corregge il lato sbagliato (o la specifica), non si adatta il fake al client.
 
 ## Lingua
 

@@ -59,6 +59,7 @@ ARP descrive **come una run di agente viene assegnata a una macchina, eseguita e
 |---|---|---|---|
 | 400 | `invalid_request` | payload non valido | non ritenta, registra nel log |
 | 401 | `token_invalid` / `token_expired` | credenziale non valida | device: chiede un nuovo login. Run: termina l'agente |
+| 403 | `forbidden` | il token non autorizza la risorsa (es. `daemon_id` nel path diverso da quello del token) | non ritenta, registra nel log |
 | 403 | `runtime_not_owned` | runtime non di questo daemon | lo rimuove, si ri-registra |
 | 404 | `not_found` | run o daemon sconosciuto | run: interrompe **subito** l'agente (§6.4). Daemon: si ri-registra |
 | 409 | `stale_dispatch` | `dispatch_token` superato | scarta il lavoro **senza segnalarlo** |
@@ -119,7 +120,7 @@ stateDiagram-v2
 - Ogni transizione è una scrittura condizionata allo stato corrente (compare-and-set).
 - Un comando terminale su una run già terminale restituisce **200** con lo stato attuale, senza modifiche.
 - `cancel_requested` è un **flag**, non uno stato: la run resta `running` finché il daemon non conferma o lo sweeper la chiude.
-- **Cosa eredita un retry.** Se la run precedente ha fissato un `session_id` e **non** ha `session_poisoned`, il retry riceve `resume.session_id` = quel valore, `resume.expected: true` e `workspace.branch.continue: true` sullo stesso branch. Così l'agente riprende da dove era arrivato invece di rifare lavoro già eseguito. Se la sessione è avvelenata, si riparte da zero con una nota nel prompt.
+- **Cosa eredita un retry.** Se la run precedente ha fissato un `session_id` e **non** ha `session_poisoned`, il retry riceve `resume.session_id` = quel valore, `resume.expected: true` e `workspace.branch.continue: true` sullo stesso branch. Così l'agente riprende da dove era arrivato invece di rifare lavoro già eseguito. Se la sessione è avvelenata, si riparte con una sessione nuova e una nota nel prompt; il branch, se la run precedente ne ha riportato uno, prosegue comunque (`continue: true`), così il lavoro già committato non va perso.
 - `waiting_local` è riservato alla fase 2 (attesa del lock sulla cartella locale), non serve in v1.
 
 **`failure_reason`** (enum chiuso; decide se ritentare):
@@ -225,6 +226,7 @@ Un errore su un elemento non annulla quelli già assegnati: si restituisce un ba
 - **Start:** `POST /runs/{id}/start {dispatch_token, runtime_id, capabilities}` porta la run a `running`.
   - 409 `stale_dispatch`: il daemon pulisce, **non** avvia l'agente e non invia altro.
   - Il daemon NON DEVE avviare l'agente prima di un `start` riuscito.
+  - `start` o `prepare-lease` su una run cancellata mentre era `dispatched`: 409 `invalid_transition`. Il daemon pulisce e non ritenta.
 - **Cancellazione:** il daemon interroga `GET /runs/{id}/status` ogni `status_poll_s` (5). Risposta: `{status, cancel_requested}`.
   - `cancel_requested: true` → interrompe l'agente (cancellazione nativa, poi kill del gruppo di processi) e manda `cancel-ack`.
   - `404` → stop immediato, senza `cancel-ack`.
@@ -370,7 +372,7 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 ### 9.3 Regole
 - I messaggi **non hanno contenuto**: niente dati delle run, solo un invito a fare claim o heartbeat.
 - **Il claim non passa mai dal canale di sveglia.** Polling e heartbeat restano attivi anche con la sveglia connessa.
-- Connessione morta: nessun byte (SSE) o nessun frame (WebSocket) per più di 2 × `wake.keepalive_s`. Il daemon la chiude e riconnette.
+- Connessione morta: nessun byte (SSE) o nessun frame, compresi i frame di controllo ping/pong (WebSocket), per più di 2 × `wake.keepalive_s`. Il daemon la chiude e riconnette.
 - Riconnessione: backoff da 1 a 30 s con ±20% di jitter. Il backoff si azzera solo se la connessione è rimasta viva almeno 10 s dopo `ready`. Dopo ogni riconnessione: claim di recupero, replay dell'outbox, poll dello stato delle run attive.
 - Lato server: se il server notifica altri client (per esempio un'interfaccia web) dell'accodamento di una run, DEVE farlo **prima** della sveglia al daemon.
 
@@ -401,6 +403,7 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 
 **Compatibilità:**
 - Campi nuovi: solo **additivi**. Chi riceve DEVE ignorare quelli sconosciuti.
+- Tipi di evento sconosciuti (§8): il server li scarta senza errore e li conta come accettati, così un daemon più recente non perde il batch.
 - Booleani introdotti dopo la v1: **tre stati** (assente ≠ `false`).
 - Una rottura del contratto richiede `/api/arp/v2`. Il server DOVREBBE servire v1 e v2 in parallelo per almeno una release del daemon.
 
@@ -421,11 +424,11 @@ Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto 
 
 **Outbox (obbligatorio per il daemon):**
 - prima del primo invio, l'esito viene scritto su disco: un file per run, 0600, scrittura su temp + fsync + rename;
-- directory separata per server, profilo e daemon. **Mai token nel file**;
+- directory separata per server, profilo e daemon. **Mai credenziali nel file** (device token, token di run). Il `dispatch_token` sì: è un valore di fencing, serve a consegnare l'esito e non dà accesso a nulla;
 - retry con backoff 4/8/16/32/64 s su 5xx, 408, 429 e errori di rete; poi replay all'avvio e a ogni riconnessione, con backoff fino a 5 min;
 - il file si cancella solo dopo un 2xx;
-- **quarantena** solo dopo 3 rifiuti permanenti (4xx diversi da 408/429) distribuiti su almeno 10 minuti. Un `complete` in quarantena genera un `fail` sintetico, e l'originale viene conservato per diagnosi;
-- un successo che non si riesce a consegnare NON DEVE mai diventare un fallimento.
+- **quarantena** solo dopo 3 rifiuti permanenti (4xx diversi da 401, 403, 408 e 429: i problemi di credenziali non sono un rifiuto dell'esito, vedi §4.3) distribuiti su almeno 10 minuti. Un `complete` in quarantena genera un `fail` sintetico (`agent_error`, con il motivo del rifiuto nel messaggio e `session_id`/`branch` dell'originale), e l'originale viene conservato per diagnosi. Senza, la run resterebbe `running` per sempre;
+- un successo che non si riesce a consegnare per errori **transitori** (rete, 5xx, 408, 429) NON DEVE mai diventare un fallimento: resta nell'outbox finché non passa. Solo la quarantena qui sopra, cioè un rifiuto permanente del server, porta al `fail` sintetico.
 
 **Parametri** (inviati dal server in `config`, con questi valori di default):
 
