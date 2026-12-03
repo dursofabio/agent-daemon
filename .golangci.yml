@@ -1,0 +1,26 @@
+version: "2"
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose
+    - errorlint
+    - nilerr
+    - unconvert
+  settings:
+    errcheck:
+      # Closing pipes and files during cleanup: the error carries no useful information.
+      exclude-functions:
+        - (io.Closer).Close
+        - (*os.File).Close
+        - (io.ReadCloser).Close
+        - (io.WriteCloser).Close
+  exclusions:
+    rules:
+      # The fake CLI in tests writes to stdout and log files on a best-effort basis.
+      - path: _test\.go
+        linters: [errcheck]
+
+formatters:
+  enable:
+    - gofmt

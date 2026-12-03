@@ -85,7 +85,7 @@
 <body>
 <main>
 <h1>Agent Run Protocol v1</h1>
-<p class="sub">Come il server (board) e il daemon (laptop) si passano il lavoro degli agenti.</p>
+<p class="sub">Come il server ARP e il daemon (laptop) si passano il lavoro degli agenti.</p>
 
 <!-- 1. ATTORI -->
 <h2><span class="n">1</span>Chi c'è</h2>
@@ -97,11 +97,11 @@
   </defs>
   <rect class="box" x="15" y="45" width="115" height="50" rx="8"/><text x="72" y="75" text-anchor="middle">PM / Team</text>
 
-  <rect class="grp" x="165" y="15" width="285" height="310" rx="12"/><text x="180" y="36" font-weight="600">Server Laravel (VPS)</text>
-  <rect class="box" x="185" y="50" width="245" height="40" rx="8"/><text x="307" y="75" text-anchor="middle">Board (Filament)</text>
+  <rect class="grp" x="165" y="15" width="285" height="310" rx="12"/><text x="180" y="36" font-weight="600">Server ARP</text>
+  <rect class="box" x="185" y="50" width="245" height="40" rx="8"/><text x="307" y="75" text-anchor="middle">Board (interfaccia web)</text>
   <rect class="box" x="185" y="105" width="245" height="40" rx="8"/><text x="307" y="130" text-anchor="middle">Coda run + stati</text>
   <rect class="box" x="185" y="160" width="245" height="40" rx="8"/><text x="307" y="185" text-anchor="middle">Sweeper (ogni 30 s)</text>
-  <rect class="box" x="185" y="215" width="245" height="40" rx="8"/><text x="307" y="240" text-anchor="middle">Reverb (WebSocket)</text>
+  <rect class="box" x="185" y="215" width="245" height="40" rx="8"/><text x="307" y="240" text-anchor="middle">Sveglia (SSE / WebSocket)</text>
   <rect class="box" x="185" y="270" width="245" height="40" rx="8"/><text x="307" y="295" text-anchor="middle">MCP server</text>
 
   <rect class="grp" x="545" y="15" width="320" height="310" rx="12"/><text x="560" y="36" font-weight="600">Laptop sviluppatore</text>
@@ -119,7 +119,7 @@
   <line class="ln dash" x1="790" y1="201" x2="790" y2="343" marker-end="url(#a)"/><text class="mute" x="798" y="270">login</text><text class="mute" x="798" y="285">del dev</text>
 </svg>
 <div class="rules">
-  <div class="rule"><b>HTTP è la verità</b>Il WebSocket dice solo "c'è lavoro". Senza, si fa polling ogni 30 s.</div>
+  <div class="rule"><b>HTTP è la verità</b>La sveglia (SSE o WebSocket) dice solo "c'è lavoro". Senza, si fa polling ogni 30 s.</div>
   <div class="rule"><b>Ripetere è sicuro</b>Ogni chiamata si può ripetere senza effetti doppi.</div>
   <div class="rule"><b>Server cieco al vendor</b>Vede solo eventi normalizzati, non sa quale CLI gira.</div>
 </div>

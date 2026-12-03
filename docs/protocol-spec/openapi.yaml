@@ -1,13 +1,14 @@
 openapi: 3.1.0
 info:
   title: Agent Run Protocol (ARP)
-  version: 1.0.0-draft.1
+  version: 1.0.0-draft.2
   license:
     name: PolyForm Noncommercial License 1.0.0
     identifier: PolyForm-Noncommercial-1.0.0
   description: |
-    Contract between a laptop daemon that drives AI coding-agent CLIs and the server
-    (`laravel-agent-runs`). Normative rules live in README.md; this file defines shapes.
+    Contract between a laptop daemon that drives AI coding-agent CLIs and an ARP server
+    (any implementation, in any language). Normative rules live in README.md; this file
+    defines shapes.
 servers:
   - url: https://{host}/api/arp/v1
     variables:
@@ -497,32 +498,41 @@ paths:
                   status: { $ref: '#/components/schemas/RunStatus' }
                   expires_at: { type: string, format: date-time }
 
-  /wake/auth:
-    post:
+  /daemons/{daemonId}/wake:
+    get:
       tags: [daemon]
-      operationId: authorizeWakeChannel
-      summary: Pusher/Reverb private-channel authorization for the daemon wake channel (device token)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [socket_id, channel_name]
-              properties:
-                socket_id: { type: string }
-                channel_name: { type: string, example: 'private-arp.daemon.{daemon_id}' }
+      operationId: openWakeChannel
+      summary: Content-free wake channel (SSE or WebSocket, see README §9)
+      description: |
+        Same endpoint for both transports, chosen by the request:
+        `Accept: text/event-stream` opens an SSE stream (`wake.sse`);
+        a WebSocket handshake with subprotocol `arp.wake.v1` opens a WebSocket (`wake.websocket`).
+        Messages: `ready {}`, `run.available {runtime_id}`, `daemon.refresh {}`. Unknown names MUST be ignored.
+        SSE: `event: <name>` + `data: <JSON object>`; keepalive comment every `wake.keepalive_s`.
+        WebSocket: one text frame per message, `{"event": "<name>", "data": {...}}`; ping every `wake.keepalive_s`.
+      parameters:
+        - $ref: '#/components/parameters/DaemonId'
+        - $ref: '#/components/parameters/ArpClient'
+        - $ref: '#/components/parameters/ArpCapabilities'
       responses:
+        '101':
+          description: Switching to WebSocket (subprotocol `arp.wake.v1`)
         '200':
-          description: Pusher auth signature
+          description: SSE stream
           content:
-            application/json:
+            text/event-stream:
               schema:
-                type: object
-                required: [auth]
-                properties:
-                  auth: { type: string, description: '<app_key>:<hex HMAC-SHA256 of "socket_id:channel_name">' }
+                type: string
+                example: |
+                  event: ready
+                  data: {}
+
+                  event: run.available
+                  data: {"runtime_id":"01934f6e-7a1b-7c3d-9e8f-0a1b2c3d4e5f"}
+
+                  : keepalive
         '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
 
   /skills/{sha256}:
     get:
@@ -670,17 +680,9 @@ components:
         max_concurrent_runs: { type: integer, default: 20 }
         wake:
           type: object
+          description: Wake channel parameters; the transports themselves are announced as capabilities (`wake.sse`, `wake.websocket`)
           properties:
-            kind: { type: string, enum: [pusher, none] }
-            pusher:
-              type: object
-              properties:
-                host: { type: string }
-                port: { type: integer }
-                scheme: { type: string, enum: [https, http] }
-                app_key: { type: string }
-                channel: { type: string, example: 'private-arp.daemon.{daemon_id}' }
-                auth_endpoint: { type: string, example: /api/arp/v1/wake/auth }
+            keepalive_s: { type: integer, default: 25 }
 
     DaemonCommand:
       type: object

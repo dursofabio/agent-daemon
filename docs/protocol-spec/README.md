@@ -1,6 +1,6 @@
 # Agent Run Protocol (ARP) v1 — specifica
 
-> Bozza 0.1 del 2026-12-03. Contratto fra **daemon** (laptop, pilota agenti di coding) e **server** (pacchetto `laravel-agent-runs`).
+> Bozza 0.2 del 2026-12-03. Contratto fra **daemon** (laptop, pilota agenti di coding) e **server ARP** (qualsiasi implementazione, in qualsiasi linguaggio, che rispetta questo documento).
 > File compagno: [`openapi.yaml`](openapi.yaml), la forma esatta di richieste e risposte. In caso di conflitto **vale questo documento**, e l'OpenAPI va corretto.
 > Le parole **DEVE / NON DEVE / DOVREBBE / PUÒ** hanno il senso di RFC 2119.
 > Gli identificativi (endpoint, campi, valori enum) sono in inglese perché sono parte del contratto.
@@ -47,7 +47,7 @@ ARP descrive **come una run di agente viene assegnata a una macchina, eseguita e
 
 - **Base URL:** `{server}/api/arp/v1`. Solo HTTPS, eccetto `localhost` in sviluppo.
 - **Formato:** JSON UTF-8.
-  - Il server DEVE rimuovere i byte NUL da ogni stringa ricevuta, perché PostgreSQL li rifiuta.
+  - Il server DEVE rimuovere i byte NUL da ogni stringa ricevuta: molti sistemi di storage li rifiutano, e un solo byte può bloccare una run.
   - Date in RFC 3339 con millisecondi, in UTC.
 - **Autenticazione:** `Authorization: Bearer <token>`.
 - **Header obbligatori del daemon** su ogni richiesta:
@@ -208,7 +208,7 @@ Il server porta a `failed` (`runtime_recovery`) le run in `dispatched`/`running`
 **Lato server, in una transazione per agente:**
 1. lock dell'agente;
 2. limiti di concorrenza dell'agente e del runtime;
-3. prossima run per priorità ed età, con `SKIP LOCKED`, che rispetti tutte queste condizioni:
+3. prossima run per priorità ed età, con un lock di riga che salta le righe già bloccate da altri claim (o un meccanismo equivalente), che rispetti tutte queste condizioni:
    - agente ancora legato a quel runtime;
    - runtime fresco;
    - nessun'altra run attiva per lo **stesso agente sullo stesso subject**;
@@ -245,7 +245,7 @@ Contenuto preparato dall'app ospite. Il daemon lo tratta come opaco, salvo i cam
   "prompt": "…",                              // messaggio utente di questo turno
   "brief": { "content": "…", "sha256": "…" }, // → CLAUDE.md / AGENTS.md (blocco con marker)
   "skills": [ { "name": "sd-implement", "sha256": "…", "url": "/api/arp/v1/skills/{sha256}" } ],
-  "mcp_servers": [ { "name": "board", "transport": "http", "url": "…",
+  "mcp_servers": [ { "name": "app", "transport": "http", "url": "…",
                      "headers": { "Authorization": "Bearer {{run_token}}" } } ],
   "workspace": {
     "mode": "local_worktree",                 // v1: local_worktree | managed_clone (fase 2)
@@ -328,17 +328,51 @@ Contenuto preparato dall'app ospite. Il daemon lo tratta come opaco, salvo i cam
 
 ## 9. Canale di sveglia (opzionale)
 
-Il server annuncia uno di questi meccanismi in `server_capabilities`:
-- `wake.pusher`: canale privato Reverb/Pusher `private-arp.daemon.{daemon_id}`. Eventi: `run.available {runtime_id}`, `daemon.refresh`.
-  - L'autorizzazione del canale passa da **`POST /api/arp/v1/wake/auth {socket_id, channel_name}`**, autenticato con il device token. Il `/broadcasting/auth` standard di Laravel usa la sessione web e non accetta il device token.
-  - Il server verifica che `channel_name` sia esattamente quello del daemon del token e restituisce `{auth}` nel formato Pusher (`<app_key>:<firma HMAC-SHA256 di "socket_id:channel_name">`).
-- `wake.none`: solo polling.
+Il server annuncia in `server_capabilities` zero, uno o entrambi i meccanismi:
+- `wake.sse`: stream Server-Sent Events;
+- `wake.websocket`: connessione WebSocket.
 
-**Regole:**
+Nessuna capability `wake.*` = solo polling. Il daemon:
+- apre **al massimo una** connessione di sveglia, e solo di un tipo annunciato dal server;
+- se il server li annuncia entrambi, DOVREBBE preferire `wake.sse`.
+
+### 9.1 Endpoint
+`GET /daemons/{daemon_id}/wake`, autenticato con il device token come ogni altra chiamata.
+- Lo stesso endpoint serve entrambi i trasporti:
+  - `Accept: text/event-stream` → SSE;
+  - handshake WebSocket (`Upgrade: websocket`) con sottoprotocollo `arp.wake.v1` → WebSocket. Il server DEVE selezionare `arp.wake.v1`, altrimenti il daemon chiude.
+- 403 se `daemon_id` non è il daemon del token.
+- 404 se il server non supporta il trasporto richiesto.
+
+### 9.2 Messaggi
+Ogni messaggio ha un **nome** e un **payload**. Il payload è sempre un oggetto JSON, anche vuoto.
+
+| Nome | Payload | Cosa fa il daemon |
+|---|---|---|
+| `ready` | `{}` | primo messaggio dopo l'apertura: la sottoscrizione è attiva |
+| `run.available` | `{runtime_id}` | claim immediato (§6.3) |
+| `daemon.refresh` | `{}` | heartbeat immediato (§6.2) |
+
+- Nomi sconosciuti e campi sconosciuti: ignorati.
+- Niente replay: i messaggi non hanno id. Dopo una riconnessione il claim di recupero copre quelli persi.
+
+**Codifica SSE:**
+- `event: <nome>`, poi `data: <payload JSON su una riga>`, poi una riga vuota;
+- keepalive: una riga di commento (`: keepalive`) ogni `wake.keepalive_s`;
+- il server DEVE disattivare buffering e compressione dello stream e rispondere con `Cache-Control: no-store`;
+- il campo `retry:` di SSE viene ignorato: vale il backoff di §9.3.
+
+**Codifica WebSocket:**
+- un frame di testo per messaggio: `{"event": "<nome>", "data": {…}}`;
+- keepalive: frame di ping ogni `wake.keepalive_s`, a cui il daemon risponde con pong;
+- il daemon NON DEVE inviare messaggi di dati; il server li ignora.
+
+### 9.3 Regole
 - I messaggi **non hanno contenuto**: niente dati delle run, solo un invito a fare claim o heartbeat.
-- **Il claim non passa mai dal canale di sveglia.**
-- Riconnessione: backoff da 1 a 30 s con ±20% di jitter. Il backoff si azzera solo se la connessione è rimasta viva almeno 10 s. Dopo ogni riconnessione: claim di recupero, replay dell'outbox, poll dello stato delle run attive.
-- Lato server: l'evento `queued` verso i browser DEVE essere pubblicato **prima** della sveglia al daemon.
+- **Il claim non passa mai dal canale di sveglia.** Polling e heartbeat restano attivi anche con la sveglia connessa.
+- Connessione morta: nessun byte (SSE) o nessun frame (WebSocket) per più di 2 × `wake.keepalive_s`. Il daemon la chiude e riconnette.
+- Riconnessione: backoff da 1 a 30 s con ±20% di jitter. Il backoff si azzera solo se la connessione è rimasta viva almeno 10 s dopo `ready`. Dopo ogni riconnessione: claim di recupero, replay dell'outbox, poll dello stato delle run attive.
+- Lato server: se il server notifica altri client (per esempio un'interfaccia web) dell'accodamento di una run, DEVE farlo **prima** della sveglia al daemon.
 
 ---
 
@@ -360,7 +394,8 @@ Il server annuncia uno di questi meccanismi in `server_capabilities`:
 | `workspace.managed_clone` | daemon | fase 2 | clona dai `repos[].url` |
 | `policy.enforce` | daemon | ✔ (profili TBD) | applica il profilo indicato in `policy.profile` (Appendice A) |
 | `events.raw` | server | — | accetta `raw` |
-| `wake.pusher` / `wake.none` | server | ✔ | canale di sveglia |
+| `wake.sse` | server | ✔ | canale di sveglia via SSE (§9) |
+| `wake.websocket` | server | ✔ | canale di sveglia via WebSocket (§9) |
 | `run.steer` | entrambi | fase 2 | messaggi a run in corso (`/runs/{id}/inputs`) |
 | `update.signed` | entrambi | ✔ | aggiornamenti con firma verificata |
 
@@ -409,6 +444,7 @@ Il server annuncia uno di questi meccanismi in `server_capabilities`:
 | `cancel_ack_timeout_s` | 120 | una run con `cancel_requested` senza `cancel-ack` entro questo tempo → `cancelled` d'ufficio |
 | `run_token_max_ttl_s` | 86400 | **in v1 le run oltre 24 h non sono supportate**: il token scade e l'agente perde l'accesso all'app. Il watchdog di inattività (2 h) le chiude quasi sempre prima |
 | `max_concurrent_runs` (per daemon) | 20 | limite superiore di sicurezza. I limiti veri sono per agente e per runtime, sul server |
+| `wake.keepalive_s` | 25 | intervallo dei keepalive sul canale di sveglia (§9) |
 
 **Sweeper (server, ogni 30 s):**
 - runtime → offline dopo `runtime_stale_after_s`;
@@ -439,7 +475,7 @@ Il server annuncia uno di questi meccanismi in `server_capabilities`:
 - `workspace.managed_clone`, `waiting_local`: modalità in-place con lock condiviso.
 - `run.steer`: `GET /runs/{id}/inputs`, `POST /runs/{id}/inputs/{iid}/ack`.
 - Ambienti di sviluppo (dev server per run) e relativi comandi via heartbeat.
-- Claim via WebSocket RPC.
+- Claim o altri comandi sul canale di sveglia (in v1 è solo un segnale, §9).
 
 ---
 
@@ -451,7 +487,8 @@ Una suite di test di conformità (fase 1) DEVE coprire almeno:
 - riconsegna dopo una risposta di claim persa;
 - `recover-orphans` solo al primo avvio del processo, **dopo** il replay dell'outbox, e senza toccare le run in `pending_terminal_run_ids`;
 - un retry eredita sessione e branch quando la sessione non è avvelenata;
-- `wake/auth` rifiuta un canale di un altro daemon;
+- `GET /daemons/{id}/wake` con il device token di un altro daemon → 403;
+- sveglia: `ready` come primo messaggio, keepalive entro `wake.keepalive_s`, nomi sconosciuti ignorati;
 - token di run rifiutato dopo lo stato terminale;
 - `max_runs: 0` non assegna nulla;
 - byte NUL rimossi.

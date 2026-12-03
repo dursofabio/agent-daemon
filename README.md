@@ -69,6 +69,7 @@ Requisiti: Go 1.26+, macOS o Linux.
 ```sh
 go vet ./...
 go test -race ./...                                    # nessun CLI reale, nessuna quota
+golangci-lint run ./...
 AGENTD_SMOKE=1 go test ./drivers/claude -run Smoke -v  # usa il CLI claude installato (modello haiku)
 ```
 
@@ -79,6 +80,7 @@ I test del driver riproducono trascrizioni registrate dal CLI reale ([`drivers/c
 - [Specifica ARP v1](docs/protocol-spec/README.md) e [OpenAPI](docs/protocol-spec/openapi.yaml)
 - [Flusso visuale](docs/protocol-spec/flusso-arp.html)
 - [Architettura delle librerie](docs/ARCHITETTURA-librerie.md)
+- [Istruzioni per gli agenti di coding](AGENTS.md) e [come contribuire](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 
 ## Licenza

@@ -1,6 +1,6 @@
 # Architettura: librerie riutilizzabili per eseguire agenti di coding
 
-> Bozza del 2026-12-03. Descrive driver degli agenti, daemon e lato server del protocollo.
+> Bozza del 2026-12-03. Descrive driver degli agenti, daemon e requisiti per il lato server del protocollo.
 > Legenda: **[proposta]** = scelta di design ancora da validare con l'implementazione.
 
 ---
@@ -14,11 +14,11 @@
 │   ├─ workspace       ← repo, worktree, brief, skill, MCP, GC     │
 │   └─ agent-drivers   ← Claude / Codex / ACP / … dietro 1 API     │
 └──────────────────────────────┬───────────────────────────────────┘
-                               │ HTTP (verità) + WebSocket (solo "sveglia")
+                               │ HTTP (verità) + SSE/WebSocket (solo "sveglia")
 ┌──────────────────────────────┴───────────────────────────────────┐
-│  server Laravel                                                  │
-│   ├─ laravel-agent-runs  ← runtime, run, claim, sweeper, eventi  │
-│   └─ app board           ← storie, criteri, gate, VCS, PM        │
+│  server ARP (qualsiasi stack)                                    │
+│   ├─ lato server ARP     ← runtime, run, claim, sweeper, eventi  │
+│   └─ app ospite (board)  ← storie, criteri, gate, VCS, PM        │
 └──────────────────────────────────────────────────────────────────┘
         + protocol-spec (OpenAPI + capability) condivisa dai due lati
 ```
@@ -29,8 +29,8 @@
 | **workspace** | sì | cache dei repo, worktree, snapshot del checkout locale, iniezione di brief, skill e MCP, GC | qualunque app che fa lavorare un agente su un repo |
 | **runner-client** | sì, ma legato al protocollo | claim, lease, outbox, invio eventi, cancellazione | ogni client che parla il nostro protocollo |
 | **protocol-spec** | sì | contratto daemon ↔ server, versionato con capability | i due lati, in qualunque linguaggio |
-| **laravel-agent-runs** | sì (pacchetto Laravel) | metà server del protocollo, modello dati delle run, sweeper, eventi realtime | qualunque app Laravel che vuole "agenti che lavorano su X" |
-| app board / daemon | no | dominio (storie, criteri, gate, VCS) e cucitura | — |
+| **lato server ARP** | sì, in qualunque linguaggio | metà server del protocollo, modello dati delle run, sweeper, eventi realtime (requisiti in §6) | qualunque app che vuole "agenti che lavorano su X" |
+| app ospite / daemon | no | dominio (storie, criteri, gate, VCS) e cucitura | — |
 
 **Il principio che rende tutto riutilizzabile:** il server non conosce i vendor degli agenti (vede solo eventi normalizzati), e le librerie non conoscono le storie (lavorano su una "run" con un soggetto generico).
 
@@ -41,13 +41,11 @@
 **Scelta: Go** (alternativa valutata: TypeScript su Bun), sulla base di questi argomenti:
 - Gruppi di processi, Job Object su Windows, `flock`, binario statico, auto-sostituzione atomica: tutto nativo in Go. In TypeScript servirebbero add-on nativi.
 - Svantaggio: non esiste un SDK ACP Go ufficiale verificato. Un client ACP proprio è JSON-RPC su stdio: è lavoro contenuto.
-- Uso da altri linguaggi: il daemon espone una piccola API HTTP locale, così un'app TypeScript o PHP sulla stessa macchina usa i driver senza re-implementarli.
-- **Problema concreto con Go: non esiste un client Pusher mantenuto** (serve per la "sveglia" via Reverb). Due strade, entrambe piccole perché HTTP resta la verità:
-  1. un client minimo del protocollo Pusher sopra `coder/websocket`: connessione, `pusher:subscribe` con firma presa da `/broadcasting/auth`, ping/pong;
-  2. un endpoint dedicato ai daemon (WebSocket semplice, SSE o long-poll) invece di Reverb.
-- Librerie Go previste: `zalando/go-keyring` (keychain), `kardianos/service` (servizio launchd/systemd/Windows), `creativeprojects/go-selfupdate` (aggiornamenti), `coder/websocket`, git via CLI.
+- Uso da altri linguaggi: il daemon espone una piccola API HTTP locale, così un'app scritta in un altro linguaggio sulla stessa macchina usa i driver senza re-implementarli.
+- **Sveglia:** il protocollo definisce un formato proprio (spec §9) su SSE o WebSocket. SSE si legge con la sola `net/http`; il WebSocket serve solo se il server non offre SSE.
+- Librerie Go previste: `zalando/go-keyring` (keychain), `kardianos/service` (servizio launchd/systemd/Windows), `creativeprojects/go-selfupdate` (aggiornamenti), `coder/websocket` (solo per `wake.websocket`), git via CLI.
 
-**Proposta:** librerie Go (`agentdrivers`, `workspace`, `runnerclient`) + daemon Go + `laravel-agent-runs` in PHP + `protocol-spec` in OpenAPI. Se il team preferisce TypeScript, il design non cambia, ma la gestione dei processi diventa il punto debole.
+**Proposta:** librerie Go (`agentdrivers`, `workspace`, `runnerclient`) + daemon Go + `protocol-spec` in OpenAPI. Il server è libero: basta che implementi ARP v1. Se il team preferisce TypeScript, il design non cambia, ma la gestione dei processi diventa il punto debole.
 
 ---
 
@@ -211,15 +209,15 @@ Proposta:
 
 ## 5. runner-client e protocollo
 
-**Regola d'oro:** HTTP è la verità. Il WebSocket porta solo **segnali di sveglia senza contenuto**. Se non si fa mai il claim via WebSocket, sparisce tutta la complessità del "doppio claim".
+**Regola d'oro:** HTTP è la verità. Il canale di sveglia (SSE o WebSocket) porta solo **segnali senza contenuto**. Se non si fa mai il claim sulla sveglia, sparisce tutta la complessità del "doppio claim".
 
 | Fase | Comportamento |
 |---|---|
-| Registrazione | `register` con `daemon_id` persistente (UUIDv7 su file 0600) e runtime rilevati (provider, versione). Header `X-Client-Capabilities` |
+| Registrazione | `register` con `daemon_id` persistente (UUIDv7 su file 0600) e runtime rilevati (provider, versione). Header `ARP-Capabilities` |
 | Heartbeat | ogni 15 s. La risposta porta comandi pendenti e `server_capabilities` |
-| Claim | **batch** (`runtime_ids`, `max_tasks`), **solo con slot già occupato**: un task assegnato non resta mai in `dispatched` senza capacità. Poll ogni 30 s, immediato su segnale di sveglia |
+| Claim | **batch** (`runtime_ids`, `max_tasks`), **solo con slot già occupato**: un task assegnato non resta mai in `dispatched` senza capacità. Poll ogni 30 s, immediato su `run.available` |
 | Preparazione | lease rinnovabile ogni 15 s (lato server dura 45 s) mentre si prepara la worktree |
-| Start | `start` con `runtime_id` + `dispatched_at` come **fencing token**: 409 = claim perso, si scarta tutto in silenzio |
+| Start | `start` con `runtime_id` + `dispatch_token` come **fencing token**: 409 = claim perso, si scarta tutto in silenzio |
 | Eventi | batch ogni 150–500 ms, `seq` per run assegnato dal daemon, timestamp al momento dell'osservazione, input dei tool **redatti sul daemon**. Batch persi = buchi nei `seq` tollerati dal server |
 | Uso dei token | snapshot cumulativi, il server sovrascrive (replay sicuro) |
 | Esito | `complete` / `fail` / `cancel-ack` con retry e backoff, più un **outbox durevole su disco** (un file 0600 per run, fsync, rename atomico), rigiocato all'avvio e a ogni riconnessione. "Già terminale" = successo |
@@ -235,22 +233,24 @@ Proposta:
 
 ---
 
-## 6. laravel-agent-runs (pacchetto server)
+## 6. Requisiti di un server ARP
 
-**Database: PostgreSQL consigliato.**
-- Serve un indice unico parziale per la deduplica delle run pendenti.
-- Il claim usa `FOR UPDATE SKIP LOCKED`, che esiste anche in MySQL 8; l'indice parziale in MySQL no.
-- Rimuovere i byte NUL da ogni stringa che arriva dal daemon: Postgres li rifiuta, e un solo byte può bloccare una run in `running`.
+Questa sezione descrive cosa deve garantire **qualsiasi** server che implementa ARP v1, senza imporre linguaggio, framework o database. Le regole normative sono nella [specifica](protocol-spec/README.md); qui c'è il modello che le rende realizzabili.
 
-**Tabelle (v1):**
+**Storage:**
+- Serve una garanzia di **unicità** per la deduplica delle run pendenti (stesso agente, stesso subject) e per gli eventi `(run_id, seq)`.
+- Il claim ha bisogno di **lock di riga che saltano le righe già bloccate** da altri claim concorrenti, o di un meccanismo equivalente (code atomiche, compare-and-set).
+- Rimuovere i byte NUL da ogni stringa che arriva dal daemon: molti sistemi di storage li rifiutano, e un solo byte può bloccare una run in `running`.
 
-| Tabella | Contenuto |
+**Modello dati indicativo (v1).** I nomi sono solo un esempio:
+
+| Entità | Contenuto |
 |---|---|
 | `daemons` | daemon registrati: utente, nome, ultimo contatto, versione, capability |
 | `runtimes` | coppia daemon × provider: stato, versione, limite di concorrenza opzionale |
 | `agents` | `runtime_id`, concorrenza (default 1), modello, istruzioni, env cifrato, archiviazione |
 | `agent_runs` | vedi sotto |
-| `agent_run_events` | `(run_id, seq)` unico; tipo, tool, call_id, contenuto, input jsonb, output, flag di troncamento |
+| `agent_run_events` | `(run_id, seq)` unico; tipo, tool, call_id, contenuto, input JSON, output, flag di troncamento |
 | `agent_run_usage` | chiave `(run, provider, model)`, upsert |
 | `run_tokens` | solo hash, legati a run, agente e utente |
 | `daemon_tokens` | solo hash, con scadenza e revoca |
@@ -267,16 +267,16 @@ Proposta:
 
 **Stati di una run:** `queued → dispatched → running → completed | failed | cancelled`, più `deferred` (con `fire_at`).
 
-**Claim (in una transazione):**
+**Claim (atomico, in una transazione o equivalente):**
 1. lock della riga dell'agente;
 2. limite di concorrenza dell'agente, poi limite del runtime;
-3. prossima run in ordine priorità/età con `SKIP LOCKED`, che rispetti tutte queste condizioni:
+3. prossima run in ordine priorità/età, saltando quelle bloccate da altri claim, che rispetti tutte queste condizioni:
    - agente ancora legato a quel runtime;
    - runtime "fresco" (150 s);
    - **nessun'altra run attiva per lo stesso agente sullo stesso soggetto**;
 4. creazione del token di run **nella stessa transazione**.
 
-**Sweeper ogni 30 s:**
+**Sweeper (processo periodico, ogni 30 s):**
 - runtime stantio dopo 150 s;
 - `dispatched` con lease scaduto → fallita dopo 300 s, oppure **riconsegnata** dopo 90 s;
 - `running` **mai uccisa a orologio se il runtime è vivo**;
@@ -287,14 +287,19 @@ Proposta:
 
 **Input durante una run in coda:** un nuovo commento si accorpa alla run non ancora reclamata, che viene riattribuita al nuovo autore. A fine run si rigiocano gli input non consegnati, confrontando ricevute e piano.
 
-**Reverb:**
-- per i browser: `private-workspace.{id}` per il ciclo di vita delle run, `private-run.{id}` per gli eventi. Alla riconnessione si recupera con `GET runs/{id}/events?since=`;
-- per i daemon: canale privato con sola "sveglia".
+**Idempotenza:**
+- eventi deduplicati per `(run, seq)`; buchi nei `seq` tollerati;
+- esiti terminali una volta sola, una ripetizione restituisce 200;
+- uso dei token in upsert su `(run, provider, model)`.
 
-**Cosa fornisce l'app che ospita il pacchetto** (resta fuori dal pacchetto):
+**Tempo reale:**
+- verso le interfacce (browser o altro): canale a scelta del server, fuori da ARP. Alla riconnessione si recupera con `GET runs/{id}/events?since=`;
+- verso i daemon: solo il canale di sveglia di ARP (spec §9, `wake.sse` e/o `wake.websocket`), senza contenuto.
+
+**Cosa fornisce l'app ospite** (resta fuori dalla parte ARP del server):
 - l'interfaccia `RunSubject`: payload del prompt e snapshot, chiave di serializzazione, autorizzazione;
 - le policy di trigger: assegnazione, menzione, accorpamento dei commenti, parcheggio in backlog;
-- le guardie di workflow, cioè il nostro 409 `workflow_step_moved` e i gate dei criteri;
+- le guardie di workflow (per esempio un 409 quando il subject ha cambiato stato dopo il claim) e i gate dei criteri;
 - la risoluzione dei ruoli.
 
 **API per gli agenti:**
@@ -311,8 +316,8 @@ Proposta:
 |---|---|---|
 | agent-drivers | Claude stream-json, Codex app-server, ACP generico (validato con OpenCode e Kiro; Gemini CLI da verificare); hook di policy; resume con rilevamento del rifiuto; cancellazione del gruppo di processi | Cursor, Copilot, Qwen, pool di processi pronti, steering per tutti, Windows `.ps1` |
 | workspace | solo checkout locale in **worktree** con snapshot e limiti; brief con marker + skip-worktree; skill e MCP; GC per età | modalità in-place, cache dei repo remoti, branch che proseguono con replay a tre vie, migrazione delle trascrizioni, ambienti dev con blocchi di porte |
-| runner-client | un profilo; login via browser → token nel keychain; claim HTTP + sveglia WS; heartbeat; eventi a batch; outbox; cancel via poll; watchdog di inattività 2h; `/health` e `/shutdown` **autenticati** | auto-update **firmato**, avvio automatico, auto-riparazione dei path, più profili |
-| laravel-agent-runs | tabelle sopra, claim, fencing, sweeper, retry, eventi, uso, token, Reverb | sessioni avvelenate, steering, wakeup, rollup dell'uso, privacy dei dettagli dei tool |
+| runner-client | un profilo; login via browser → token nel keychain; claim HTTP + sveglia SSE/WebSocket; heartbeat; eventi a batch; outbox; cancel via poll; watchdog di inattività 2h; `/health` e `/shutdown` **autenticati** | auto-update **firmato**, avvio automatico, auto-riparazione dei path, più profili |
+| lato server ARP | modello dati sopra, claim, fencing, sweeper, retry, eventi, uso, token, sveglia | sessioni avvelenate, steering, run programmate (`deferred` con `fire_at`), rollup dell'uso, privacy dei dettagli dei tool |
 
 **Scelte di sicurezza:**
 - aggiornamenti firmati, non solo con checksum;
@@ -369,5 +374,4 @@ Proposta:
 
 1. **Go o TypeScript** per daemon e librerie. Consiglio Go.
 2. **Policy dei permessi:** quanto restringere per default.
-3. **PostgreSQL** per il server: sì o no.
-4. **Dove pubblicare le librerie:** monorepo con moduli separati. Licenza decisa: PolyForm Noncommercial 1.0.0.
+3. **Dove pubblicare le librerie:** monorepo con moduli separati. Licenza decisa: PolyForm Noncommercial 1.0.0.
