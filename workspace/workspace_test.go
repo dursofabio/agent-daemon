@@ -138,6 +138,9 @@ func newFixture(t *testing.T) *fixture {
 	root := canon(t.TempDir())
 	f := &fixture{root: root, repo: filepath.Join(root, "repo"), runs: filepath.Join(root, "runs"), now: time.Now()}
 	initRepo(t, f.repo)
+	if err := os.MkdirAll(filepath.Join(root, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return f
 }
 
@@ -163,6 +166,7 @@ func (f *fixture) config() Config {
 		Fetcher:       fakeFetcher{blobs: map[string][]byte{sha(skillTGZ): skillTGZ}},
 		Repos:         map[string]string{"app": f.repo},
 		DaemonID:      daemonID,
+		TempRoot:      filepath.Join(f.root, "tmp"),
 		Now:           func() time.Time { return f.now },
 	}
 }
@@ -797,9 +801,15 @@ func TestCrashRecoveryAtStartup(t *testing.T) {
 		t.Fatalf("owner %+v", o)
 	}
 
+	if des, _ := os.ReadDir(filepath.Join(f.root, "tmp")); len(des) != 1 {
+		t.Fatalf("precondition: the crashed run's TMPDIR exists: %v", des)
+	}
 	m := f.manager(t)
 	if err := m.Startup(bg); err != nil {
 		t.Fatal(err)
+	}
+	if des, _ := os.ReadDir(filepath.Join(f.root, "tmp")); len(des) != 0 {
+		t.Fatalf("the crashed run's TMPDIR survived Startup: %v", des)
 	}
 	if got := read(t, filepath.Join(wd, "CLAUDE.md")); got != "user rules\n" {
 		t.Fatalf("CLAUDE.md not restored: %q", got)

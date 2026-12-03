@@ -85,7 +85,9 @@ func start(t *testing.T, transcript, mode string, exit int, spec drivers.RunSpec
 	if d == nil {
 		d = &Driver{}
 	}
-	d.Binary = os.Args[0]
+	if d.Binary == "" && d.Resolver == nil {
+		d.Binary = os.Args[0]
+	}
 	s, err := d.Start(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
@@ -923,8 +925,11 @@ func TestNoSettingSourcesAreLoaded(t *testing.T) {
 // The idle timer does not run after the result frame: a CLI slower than the
 // idle timeout to exit still completes (ExitGrace bounds the exit).
 func TestIdleTimeoutDoesNotFireAfterResult(t *testing.T) {
-	s, _ := start(t, tPlain, "linger", 0, drivers.RunSpec{Limits: drivers.Limits{IdleTimeout: 100 * time.Millisecond}},
-		&Driver{StopGrace: 300 * time.Millisecond, ExitGrace: 500 * time.Millisecond})
+	// IdleTimeout must stay shorter than ExitGrace, so the lingering CLI is
+	// still alive when the idle timer would fire after the result; it must be
+	// long enough not to fire before the result on a loaded machine.
+	s, _ := start(t, tPlain, "linger", 0, drivers.RunSpec{Limits: drivers.Limits{IdleTimeout: 500 * time.Millisecond}},
+		&Driver{StopGrace: 300 * time.Millisecond, ExitGrace: 1500 * time.Millisecond})
 	_, r := drain(t, s)
 	if r.Status != drivers.StatusCompleted || r.Output != "OK" {
 		t.Fatalf("result %+v", r)

@@ -15,15 +15,22 @@ const MaxSocketPath = 103
 // leaves no room for socket names (lesson 20). The path is canonical
 // (/private/tmp on macOS, lesson 19). The caller removes it.
 func ShortTempDir(prefix string) (string, error) {
-	base, err := filepath.EvalSymlinks("/tmp")
-	if err != nil {
-		base = os.TempDir()
-	}
-	dir, err := os.MkdirTemp(base, Sanitize(prefix)+"-")
+	dir, err := os.MkdirTemp(ShortTempBase(), Sanitize(prefix)+"-")
 	if err != nil {
 		return "", fmt.Errorf("layout: %w", err)
 	}
 	return dir, nil
+}
+
+// ShortTempBase is the short base for temporary directories: the canonical
+// /tmp (/private/tmp on macOS, lesson 19), or os.TempDir() when /tmp cannot
+// be resolved (lesson 20).
+func ShortTempBase() string {
+	base, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		return os.TempDir()
+	}
+	return base
 }
 
 // SocketPath joins dir and name and fails if the result is too long to bind.

@@ -18,7 +18,8 @@ import (
 // Startup is the crash recovery to run before anything else. For every run
 // folder of this daemon whose owner is dead (a live owner is never touched,
 // the folder's lock is held while recovering):
-// injected files are restored, stale MCP configs deleted, and a worktree
+// injected files are restored, stale MCP configs and temporary directories
+// deleted, and a worktree
 // that was never finalized is finalized into leftovers (never committed on
 // the branch, never deleted). Folders are processed independently; the
 // errors are joined.
@@ -66,7 +67,7 @@ func (m *Manager) recoverFolder(ctx context.Context, dir layout.RunDir) error {
 		return m.settle(ctx, dir, rec, "recovered")
 	}
 	// A finalized run may still have a manifest if its Withdraw failed.
-	return m.settleFiles(ctx, dir)
+	return m.settleFiles(ctx, dir, rec)
 }
 
 // GC returns a collector over this daemon's run folders. The oracle answers
@@ -117,7 +118,7 @@ func (rm remover) RemoveWorktree(ctx context.Context, workdir string) error {
 		return fmt.Errorf("%w: repository %s of %s is no longer mapped", ErrRepoNotMapped, rec.RepoPath, workdir)
 	}
 	if !isWorktree(rec.WorktreeDir) {
-		if err := m.settleFiles(ctx, dir); err != nil {
+		if err := m.settleFiles(ctx, dir, rec); err != nil {
 			return err
 		}
 		if empty, _ := isEmpty(rec.WorktreeDir); empty {
@@ -132,12 +133,24 @@ func (rm remover) RemoveWorktree(ctx context.Context, workdir string) error {
 	return m.wt.Remove(ctx, rec.RepoPath, rec.WorktreeDir)
 }
 
-// settleFiles restores injected files and drops MCP configs.
-func (m *Manager) settleFiles(ctx context.Context, dir layout.RunDir) error {
+// settleFiles restores injected files, drops MCP configs and temporary
+// directories, and saves the agent's versions of injected files Recover had
+// to overwrite (rec may be nil: they then stay in the state dir).
+func (m *Manager) settleFiles(ctx context.Context, dir layout.RunDir, rec *record) error {
 	ctx, cancel := detached(ctx)
 	defer cancel()
 	removeMCPFiles(dir)
-	return inject.Recover(ctx, dir.StateDir(), m.git)
+	if err := m.removeTempDirs(dir); err != nil {
+		m.log.Warn("workspace: removing temporary directories", "dir", dir.Path, "err", err)
+	}
+	if err := inject.Recover(ctx, dir.StateDir(), m.git); err != nil {
+		return err
+	}
+	if rec == nil {
+		return nil
+	}
+	_, _, err := m.saveConflicts(ctx, dir, rec, rec.RunID+"-recovered-"+m.now().UTC().Format("20060102T150405.000Z"))
+	return err
 }
 
 // mapped reports whether a repository top level is one of the configured

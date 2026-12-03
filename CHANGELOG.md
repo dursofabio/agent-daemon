@@ -43,6 +43,12 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/it/1.1.0/) e il p
   - Retry interni sul download delle skill; se gli errori transitori persistono la run fallisce con `asset_unavailable`.
 - `drivers`: `RunSpec.MCPConfigFile`; il driver Claude passa a `--mcp-config` il path del file invece del JSON, così il token non finisce in argv.
 
+- `drivers/discovery`: ricerca del CLI (override, PATH, shell di login con alias neutralizzati, cache con scadenza) e sonda della versione con verdetti confermati e versione minima. Il driver Claude la usa e passa al CLI il PATH della shell di login quando serve.
+- Driver Claude: errori di rete o del provider classificati come `provider_network` (ritentabile) solo se nessun tool è partito.
+- `workspace`:
+  - `CLAUDE.md` come symlink a un file dentro la worktree (es. `AGENTS.md`) è supportato;
+  - le modifiche dell'agente al file del brief vengono conservate, togliendo solo il nostro blocco; se il blocco è stato alterato, la versione dell'agente finisce in un ref nascosto;
+  - ogni run ha un `TMPDIR` privato, rimosso alla chiusura.
 - `client`: `FetchSkill` per scaricare le skill senza timeout totale, con watchdog d'inattività; `PollActionOf` per decidere dal poll di stato; esito `OutcomeSuperseded`.
 
 ### Corretto

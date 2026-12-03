@@ -20,7 +20,14 @@
 //     "async_launched", a backgroundTaskId, or subagent_stats reporting a
 //     background start) fails the run: its answer would be premature and the
 //     process group is killed after the result anyway;
-//   - refusals count only on the main thread, never inside a subagent.
+//   - refusals count only on the main thread, never inside a subagent;
+//   - an error result caused by the provider API or the network (5xx,
+//     overload, connection, timeout; 429 only through api_error_status) is
+//     provider_network, retryable, only when no tool call started in the
+//     run; otherwise it stays agent_error with Result.ProviderNetworkError
+//     set (lesson 14). The structured api_error_status field exists in
+//     2.1.332 (null on success); its values on failure and the
+//     "API Error: ..." texts are assumptions, matched tightly.
 //
 // Facts verified against Claude Code 2.1.332 (see testdata/):
 //   - system/init carries session_id and model before anything else;
@@ -47,26 +54,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/dursofabio/agent-daemon/drivers"
+	"github.com/dursofabio/agent-daemon/drivers/discovery"
 	"github.com/dursofabio/agent-daemon/drivers/process"
 )
 
 // Name is the provider id.
 const Name = "claude"
 
+// binaryName is the CLI command; its override variable is AGENTD_CLAUDE_PATH.
+const binaryName = "claude"
+
 // Driver drives the Claude Code CLI.
 type Driver struct {
-	// Binary is the path of the CLI; empty = look up "claude" in PATH.
+	// Binary is the path of the CLI; empty = resolve "claude" with Resolver
+	// (override AGENTD_CLAUDE_PATH, then PATH, then the login shell).
 	Binary string
+	// Resolver finds the CLI when Binary is empty; nil =
+	// discovery.DefaultResolver (results cached).
+	Resolver *discovery.Resolver
 	// StopGrace is the time between SIGTERM and SIGKILL. Default 5s.
 	StopGrace time.Duration
 	// ExitGrace is how long the CLI may linger after its result frame before
@@ -92,12 +109,26 @@ func (d *Driver) Caps() drivers.Caps {
 // Start launches the CLI and sends the prompt.
 func (d *Driver) Start(ctx context.Context, spec drivers.RunSpec) (drivers.Session, error) {
 	bin := d.Binary
+	env := spec.Env
 	if bin == "" {
-		p, err := exec.LookPath("claude")
+		r := d.Resolver
+		if r == nil {
+			r = discovery.DefaultResolver
+		}
+		loc, err := r.Find(ctx, discovery.Query{Name: binaryName})
 		if err != nil {
 			return nil, fmt.Errorf("claude: CLI not found: %w", err)
 		}
-		bin = p
+		bin = loc.Path
+		// Found through the login shell: it may only run with that PATH
+		// (lesson 4), unless the caller chose a PATH on purpose.
+		if _, set := env["PATH"]; loc.LoginPATH != "" && !set {
+			env = maps.Clone(env)
+			if env == nil {
+				env = map[string]string{}
+			}
+			env["PATH"] = loc.LoginPATH
+		}
 	}
 	args, err := buildArgs(spec)
 	if err != nil {
@@ -107,7 +138,7 @@ func (d *Driver) Start(ctx context.Context, spec drivers.RunSpec) (drivers.Sessi
 		Path: bin,
 		Args: args,
 		Dir:  spec.Workdir,
-		Env:  buildEnv(os.Environ(), spec.Env),
+		Env:  buildEnv(os.Environ(), env),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("claude: start: %w", err)
@@ -346,6 +377,7 @@ type session struct {
 	res               *frame // the first result frame: it decides the outcome
 	usageTotal        drivers.Usage
 	toolCalls         int
+	toolStreamed      bool // a tool_use block started streaming (it may run before its assistant frame)
 	refusalNoFallback bool
 	asyncTool         string // first tool reported as launched in the background
 	toolNames         map[string]string
@@ -504,7 +536,10 @@ type frame struct {
 	Errors         []string  `json:"errors"`
 	Usage          *rawUsage `json:"usage"`
 	APIError       string    `json:"api_error"` // typed kind of the API error that ended the turn
-	ResultIndex    *int      `json:"result_index"`
+	// HTTP status of the API error that ended the turn (null on success).
+	// Raw on purpose: a type surprise must not fail the whole frame.
+	APIErrorStatus json.RawMessage `json:"api_error_status"`
+	ResultIndex    *int            `json:"result_index"`
 	// Per model, only the calls counted since the previous result frame.
 	// Absent (nil) is not the same as {} (nothing counted).
 	ModelUsageSince json.RawMessage `json:"model_usage_since_last_result"`
@@ -632,8 +667,20 @@ func (s *session) handleStreamEvent(f frame) {
 			Text     string `json:"text"`
 			Thinking string `json:"thinking"`
 		} `json:"delta"`
+		ContentBlock struct {
+			Type string `json:"type"`
+		} `json:"content_block"`
 	}
-	if json.Unmarshal(f.Event, &ev) != nil || ev.Type != "content_block_delta" {
+	if json.Unmarshal(f.Event, &ev) != nil {
+		return
+	}
+	if ev.Type == "content_block_start" && strings.HasSuffix(ev.ContentBlock.Type, "tool_use") {
+		// tool_use, server_tool_use, mcp_tool_use: count it for the retry
+		// decision even if the assistant frame never arrives (lesson 14).
+		s.toolStreamed = true
+		return
+	}
+	if ev.Type != "content_block_delta" {
 		return
 	}
 	switch ev.Delta.Type {
@@ -956,6 +1003,59 @@ var poisonedHistoryPhrases = []string{
 	"invalid conversation history",
 }
 
+// providerNetworkError reports a terminal error result caused by the
+// provider API or the network: retrying later may succeed. Structured fields
+// win over text; text patterns are anchored at the start of the CLI's own
+// "API Error: ..." message, so an answer that merely talks about errors
+// never matches. A 429 counts only through the structured status: the text
+// of a usage limit (hours away) must not trigger quick retries.
+func providerNetworkError(res *frame) bool {
+	if st, ok := apiErrorStatus(res.APIErrorStatus); ok {
+		return st == 429 || (st >= 500 && st <= 599)
+	}
+	switch res.APIError {
+	case "overloaded_error", "overloaded", "server_error", "timeout_error", "connection_error":
+		return true
+	}
+	for _, t := range append(slices.Clone(res.Errors), res.Result) {
+		l := strings.ToLower(strings.TrimSpace(t))
+		for _, re := range networkErrorPatterns {
+			if re.MatchString(l) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Lower-case, anchored at the start of the message.
+var networkErrorPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^api error: 5\d\d\b`),             // "API Error: 529 {...overloaded_error...}", 500, 502, 503, 504
+	regexp.MustCompile(`^api error: repeated 529\b`),      // repeated overload
+	regexp.MustCompile(`^api error: connection error\b`),  // no connection to the API
+	regexp.MustCompile(`^api error: request timed out\b`), // client-side timeout
+	regexp.MustCompile(`^api error: .*\b(econnreset|econnrefused|etimedout|enotfound|eai_again)\b`),
+}
+
+// apiErrorStatus decodes api_error_status: a number (or a numeric string);
+// null or absent means no status.
+func apiErrorStatus(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false
+	}
+	var n float64
+	if json.Unmarshal(raw, &n) == nil && n > 0 {
+		return int(n), true
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(str)); err == nil && v > 0 {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
 func (s *session) finish() drivers.Result {
 	r := drivers.Result{
 		SessionID:        s.sessionID,
@@ -1034,6 +1134,14 @@ func (s *session) finish() drivers.Result {
 	case s.asyncTool != "":
 		return fail(drivers.FailureAgentError,
 			s.asyncTool+" ran in the background: the run cannot wait for it, the answer would be premature", false)
+	case (res.IsError || res.Subtype != "success") && providerNetworkError(res):
+		r.ProviderNetworkError = true
+		if s.toolCalls == 0 && !s.toolStreamed {
+			return fail(drivers.FailureProviderNetwork, "provider API or network error: "+detail, false)
+		}
+		// Lesson 14: never retry from scratch after a tool started.
+		return fail(drivers.FailureAgentError,
+			"provider API or network error after a tool call started (not retryable): "+detail, false)
 	case res.IsError || res.Subtype != "success":
 		return fail(drivers.FailureAgentError, detail, false)
 	}

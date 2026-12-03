@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/dursofabio/agent-daemon/workspace/gitx"
@@ -49,9 +50,15 @@ type Outcome struct {
 	// leftovers ref. OverLimitReason says why. Finalize does not fail.
 	OverLimit       bool
 	OverLimitReason string
-	// Cleanup is the internal commit that removed injected files the agent
-	// had committed itself, if any.
+	// Cleanup is the internal commit that removed injected files (and the
+	// brief block) the agent had committed itself, if any.
 	Cleanup string
+	// InjectConflicts lists injected files (worktree-relative) whose brief
+	// block the agent edited or removed: the original was restored and the
+	// agent's version is saved in InjectConflictsRef, a local hidden ref
+	// (never pushed) whose commit sits on top of the branch head.
+	InjectConflicts    []string
+	InjectConflictsRef string
 	// Worktree is the worktree root (kept on disk until GC).
 	Worktree string
 	// BaselineLost: Head no longer contains Baseline (the agent reset,
@@ -81,10 +88,13 @@ func (o *Outcome) BaselineErr() error {
 }
 
 // Finalize ends the run on every exit (success, failure, cancellation),
-// even with a cancelled ctx: injected files come out first, then the agent's
-// uncommitted work is committed or saved, injected files the agent committed
-// are removed from the branch by a follow-up commit, and the lease is
-// released. It is idempotent. The Outcome is returned even with an error.
+// even with a cancelled ctx: injected files come out first (the agent's own
+// edits to the brief file stay, see inject.Withdraw), then the agent's
+// uncommitted work is committed or saved, injected files and brief blocks
+// the agent committed are removed from the branch by a follow-up commit,
+// agent versions that could not be kept in place are saved under a hidden
+// ref, the run's temporary directory is deleted and the lease is released.
+// It is idempotent. The Outcome is returned even with an error.
 func (r *Run) Finalize(ctx context.Context, opts FinalizeOptions) (*Outcome, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -108,8 +118,10 @@ func (r *Run) finalize(ctx context.Context, opts FinalizeOptions) (*Outcome, err
 	var errs []error
 
 	// 1. Injected files out, before anything is committed.
+	withdrawn := true
 	if err := r.inj.Withdraw(ctx); err != nil {
 		errs = append(errs, err)
+		withdrawn = false
 	}
 	removeMCPFiles(r.Dir)
 
@@ -120,7 +132,7 @@ func (r *Run) finalize(ctx context.Context, opts FinalizeOptions) (*Outcome, err
 	}
 	res, err := m.wt.Finalize(ctx, worktree.FinalizeRequest{
 		Dir: rec.WorktreeDir, Branch: rec.Branch, AutoCommit: opts.AutoCommit,
-		Message: opts.Message, LeftoversKey: key, Exclude: rec.Created,
+		Message: opts.Message, LeftoversKey: key, Exclude: excluded(rec, withdrawn),
 	})
 	if res != nil {
 		out.Head, out.HasWork, out.AutoCommit = res.Head, res.HasWork, res.AutoCommit
@@ -158,7 +170,19 @@ func (r *Run) finalize(ctx context.Context, opts FinalizeOptions) (*Outcome, err
 		}
 	}
 
-	// 4. A record left unfinalized is settled by Startup or GC later.
+	// 4. The agent's versions of injected files that Withdraw replaced.
+	ref, paths, err := m.saveConflicts(ctx, r.Dir, rec, key)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	out.InjectConflictsRef, out.InjectConflicts = ref, paths
+
+	// 5. The temporary directory: a failure is left to Startup or GC.
+	if err := m.removeTempDirs(r.Dir); err != nil {
+		m.log.Warn("workspace: removing the temporary directory", "run_id", r.runID, "err", err)
+	}
+
+	// 6. A record left unfinalized is settled by Startup or GC later.
 	if len(errs) == 0 {
 		rec.Finalized = true
 	}
@@ -185,10 +209,14 @@ func (m *Manager) settle(ctx context.Context, dir layout.RunDir, rec *record, wh
 		return err
 	}
 	removeMCPFiles(dir)
+	if err := m.removeTempDirs(dir); err != nil {
+		m.log.Warn("workspace: removing temporary directories", "dir", dir.Path, "err", err)
+	}
 	if isWorktree(rec.WorktreeDir) {
+		key := rec.RunID + "-" + why + "-" + m.now().UTC().Format("20060102T150405.000Z")
 		res, err := m.wt.Finalize(ctx, worktree.FinalizeRequest{
-			Dir: rec.WorktreeDir, Branch: rec.Branch, Exclude: rec.Created,
-			LeftoversKey: rec.RunID + "-" + why + "-" + m.now().UTC().Format("20060102T150405.000Z"),
+			Dir: rec.WorktreeDir, Branch: rec.Branch, Exclude: excluded(rec, true),
+			LeftoversKey: key,
 		})
 		if err != nil {
 			return err
@@ -199,18 +227,51 @@ func (m *Manager) settle(ctx context.Context, dir layout.RunDir, rec *record, wh
 		if _, err := m.scrub(ctx, rec, res.HeadOnBranch); err != nil {
 			return err
 		}
+		ref, paths, err := m.saveConflicts(ctx, dir, rec, key)
+		if err != nil {
+			return err
+		}
+		if ref != "" {
+			m.log.Warn("workspace: agent's versions of injected files saved", "dir", rec.WorktreeDir, "files", paths, "ref", ref)
+		}
 	}
 	rec.Finalized = true
 	return m.saveRecord(dir, rec)
 }
 
-// scrub removes from the branch the files the injector created that the
-// agent committed (skip-worktree cannot hide untracked files from
-// "git add -A"), and reverts tracked files whose committed version carries
-// the brief block. It adds one internal commit, built with a private index
-// (git runs with hooks disabled), and moves the branch only if it did not
-// move meanwhile. Earlier commits of the agent keep them in history; the
-// branch's final tree does not.
+// excluded returns the files the injector created that must stay out of
+// the commit of the agent's uncommitted work: all of them, except a brief
+// file that, after a successful withdraw, holds only the agent's own content
+// (no block): that is the agent's work.
+func excluded(rec *record, withdrawn bool) []string {
+	if !withdrawn {
+		return rec.Created
+	}
+	var out []string
+	for _, p := range rec.Created {
+		if slices.Contains(rec.Briefs, p) {
+			fp := filepath.Join(rec.WorktreeDir, filepath.FromSlash(p))
+			if fi, err := os.Lstat(fp); err == nil && fi.Mode().IsRegular() {
+				if data, err := os.ReadFile(fp); err == nil && !bytes.Contains(data, []byte(inject.BeginMarker)) {
+					continue
+				}
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// scrub removes from the branch what the daemon injected and the agent
+// committed: files the injector created (skip-worktree cannot hide untracked
+// files from "git add -A") and the brief block. In a brief file only the
+// block goes (inject.Unrender): the agent's own content stays, and a tracked
+// brief file stripped back to its starting bytes gets its starting blob.
+// When the block cannot be located, the file reverts to its starting
+// version (or is removed if the daemon created it). It adds one internal
+// commit, built with a private index (git runs with hooks disabled), and
+// moves the branch only if it did not move meanwhile. Earlier commits of the
+// agent keep them in history; the branch's final tree does not.
 func (m *Manager) scrub(ctx context.Context, rec *record, headOnBranch bool) (string, error) {
 	if len(rec.Created) == 0 && len(rec.Modified) == 0 {
 		return "", nil
@@ -232,15 +293,37 @@ func (m *Manager) scrub(ctx context.Context, rec *record, headOnBranch bool) (st
 	var info bytes.Buffer
 	zero := strings.Repeat("0", len(head))
 	n := 0
+	put := func(mode, oid, p string) {
+		fmt.Fprintf(&info, "%s %s\t%s\x00", mode, oid, p)
+		n++
+	}
 	created, err := m.lsTree(ctx, dir, head, rec.Created)
 	if err != nil {
 		return "", err
 	}
 	for _, p := range rec.Created {
-		if _, ok := created[p]; ok {
-			fmt.Fprintf(&info, "0 %s\t%s\x00", zero, p)
-			n++
+		cur, ok := created[p]
+		if !ok {
+			continue
 		}
+		if slices.Contains(rec.Briefs, p) {
+			blob, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Args: []string{"cat-file", "blob", cur.oid}})
+			if err != nil {
+				return "", err
+			}
+			if !bytes.Contains(blob, []byte(inject.BeginMarker)) {
+				continue // the agent's own file, without our block
+			}
+			if out, ok := inject.Unrender(blob, nil); ok && len(bytes.TrimSpace(out)) > 0 {
+				oid, err := m.hashBlob(ctx, dir, out)
+				if err != nil {
+					return "", err
+				}
+				put(cur.mode, oid, p)
+				continue
+			}
+		}
+		put("0", zero, p)
 	}
 	if len(rec.Modified) > 0 {
 		now, err := m.lsTree(ctx, dir, head, rec.Modified)
@@ -263,12 +346,29 @@ func (m *Manager) scrub(ctx context.Context, rec *record, headOnBranch bool) (st
 			if !bytes.Contains(blob, []byte(inject.BeginMarker)) {
 				continue // the agent's own edit, without our block
 			}
-			if b, ok := before[p]; ok {
-				fmt.Fprintf(&info, "%s %s\t%s\x00", b.mode, b.oid, p)
-			} else {
-				fmt.Fprintf(&info, "0 %s\t%s\x00", zero, p)
+			b, had := before[p]
+			var orig []byte
+			if had {
+				if orig, err = m.git.Exec(ctx, gitx.Cmd{Dir: dir, Args: []string{"cat-file", "blob", b.oid}}); err != nil {
+					return "", err
+				}
 			}
-			n++
+			if out, ok := inject.Unrender(blob, orig); ok && !bytes.Equal(out, orig) {
+				if bytes.Equal(out, blob) {
+					continue // the block is the user's own, unchanged
+				}
+				oid, err := m.hashBlob(ctx, dir, out)
+				if err != nil {
+					return "", err
+				}
+				put(cur.mode, oid, p)
+				continue
+			}
+			if had {
+				put(b.mode, b.oid, p)
+			} else {
+				put("0", zero, p)
+			}
 		}
 	}
 	if n == 0 {
@@ -291,11 +391,7 @@ func (m *Manager) scrub(ctx context.Context, rec *record, headOnBranch bool) (st
 	if err != nil {
 		return "", err
 	}
-	idEnv := []string{
-		"GIT_AUTHOR_NAME=" + m.id.Name, "GIT_AUTHOR_EMAIL=" + m.id.Email,
-		"GIT_COMMITTER_NAME=" + m.id.Name, "GIT_COMMITTER_EMAIL=" + m.id.Email,
-	}
-	c, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: idEnv, Args: []string{
+	c, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: m.identityEnv(), Args: []string{
 		"commit-tree", strings.TrimSpace(string(tree)), "-p", head, "-m", "agentd: remove files injected by the daemon",
 	}})
 	if err != nil {
@@ -313,4 +409,103 @@ func (m *Manager) scrub(ctx context.Context, rec *record, headOnBranch bool) (st
 		}
 	}
 	return commit, nil
+}
+
+func (m *Manager) identityEnv() []string {
+	return []string{
+		"GIT_AUTHOR_NAME=" + m.id.Name, "GIT_AUTHOR_EMAIL=" + m.id.Email,
+		"GIT_COMMITTER_NAME=" + m.id.Name, "GIT_COMMITTER_EMAIL=" + m.id.Email,
+	}
+}
+
+// hashBlob stores data as a blob, byte for byte (no filters).
+func (m *Manager) hashBlob(ctx context.Context, dir string, data []byte) (string, error) {
+	out, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Args: []string{"hash-object", "-w", "--no-filters", "--stdin"}, Stdin: data})
+	return strings.TrimSpace(string(out)), err
+}
+
+// saveConflicts preserves the agent's versions of injected files that
+// Withdraw replaced with the original (inject.Conflicts): a commit on top of
+// the branch head (HEAD if the branch is gone) with those files at their
+// paths, under the local hidden ref
+// RefLeftovers<branch>/<key>-inject-conflicts. A later pass with the same
+// key stacks its commit on the existing one. The saved copies in the state
+// dir are deleted only once the ref points at them, so a failure is retried
+// by the next settle. It returns the ref and the worktree-relative paths.
+func (m *Manager) saveConflicts(ctx context.Context, d layout.RunDir, rec *record, key string) (string, []string, error) {
+	cs, err := inject.Conflicts(d.StateDir())
+	if err != nil || len(cs) == 0 || !isWorktree(rec.WorktreeDir) {
+		return "", nil, err
+	}
+	dir := rec.WorktreeDir
+	ref := worktree.RefLeftovers + rec.Branch + "/" + key + "-inject-conflicts"
+	if _, err := m.git.Run(ctx, dir, "check-ref-format", ref); err != nil {
+		return "", nil, fmt.Errorf("invalid conflicts ref %q", ref)
+	}
+	base := ""
+	for _, r := range []string{ref, "refs/heads/" + rec.Branch, "HEAD"} {
+		c, err := m.git.Run(ctx, dir, "rev-parse", "--verify", "--quiet", "--end-of-options", r+"^{commit}")
+		if err == nil {
+			base = c
+			break
+		}
+		if gitx.ExitCode(err) != 1 {
+			return "", nil, err
+		}
+	}
+	if base == "" {
+		return "", nil, fmt.Errorf("no commit to save the agent's versions of injected files on in %s", dir)
+	}
+	top := canon(dir)
+	var info bytes.Buffer
+	var paths []string
+	for _, c := range cs {
+		rel, err := filepath.Rel(top, canon(c.Path))
+		if err != nil || !filepath.IsLocal(rel) {
+			if rel, err = filepath.Rel(dir, c.Path); err != nil || !filepath.IsLocal(rel) {
+				m.log.Warn("workspace: injected file outside the worktree", "path", c.Path)
+				continue
+			}
+		}
+		rel = filepath.ToSlash(rel)
+		oid, err := m.hashBlob(ctx, dir, c.Data)
+		if err != nil {
+			return "", nil, err
+		}
+		fmt.Fprintf(&info, "100644 %s\t%s\x00", oid, rel) // later versions win
+		if !slices.Contains(paths, rel) {
+			paths = append(paths, rel)
+		}
+	}
+	if len(paths) > 0 {
+		tmp, err := os.MkdirTemp("", "agentd-conflicts-")
+		if err != nil {
+			return "", nil, err
+		}
+		defer func() { _ = os.RemoveAll(tmp) }()
+		env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
+		if _, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: env, Args: []string{"read-tree", base}}); err != nil {
+			return "", nil, err
+		}
+		if _, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: env, Args: []string{"update-index", "-z", "--index-info"}, Stdin: info.Bytes()}); err != nil {
+			return "", nil, err
+		}
+		tree, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: env, Args: []string{"write-tree"}})
+		if err != nil {
+			return "", nil, err
+		}
+		c, err := m.git.Exec(ctx, gitx.Cmd{Dir: dir, Env: m.identityEnv(), Args: []string{
+			"commit-tree", strings.TrimSpace(string(tree)), "-p", base, "-m", "agentd: agent's versions of injected files",
+		}})
+		if err != nil {
+			return "", nil, err
+		}
+		if _, err := m.git.Run(ctx, dir, "update-ref", "-m", "agentd: inject conflicts", ref, strings.TrimSpace(string(c))); err != nil {
+			return "", nil, err
+		}
+		m.log.Warn("workspace: the agent edited the daemon's block; its versions are saved", "files", paths, "ref", ref)
+	} else {
+		ref = ""
+	}
+	return ref, paths, inject.ClearConflicts(d.StateDir())
 }

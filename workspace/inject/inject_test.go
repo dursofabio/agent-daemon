@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -180,20 +181,272 @@ func TestWithdrawKeepsAgentFilesInCreatedDirs(t *testing.T) {
 	}
 }
 
-func TestAgentEditIsKeptAsConflict(t *testing.T) {
+// The agent's own edits to a brief file are its work: only our block (and
+// the separator we added) comes out.
+func TestAgentEditsToBriefAreKept(t *testing.T) {
+	const rules = "rules\n"
+	for _, tc := range []struct {
+		name, orig string
+		edit       func(written string) string
+		want       string
+	}{
+		{"edit above the block", "# P\n\nuser rules\n",
+			func(w string) string { return strings.Replace(w, "user rules", "user rules, improved", 1) },
+			"# P\n\nuser rules, improved\n"},
+		{"append after the block", "# P\nuser\n",
+			func(w string) string { return w + "agent note\n" },
+			"# P\nuser\nagent note\n"},
+		{"append after the block, no final newline", "# P\nuser",
+			func(w string) string { return w + "agent note\n" },
+			"# P\nuser\nagent note\n"},
+		{"edit last line, no final newline", "# P\nuser",
+			func(w string) string { return strings.Replace(w, "user", "user!", 1) },
+			"# P\nuser!"},
+		{"crlf", "a\r\nb\r\n",
+			func(w string) string { return "x\r\n" + w },
+			"x\r\na\r\nb\r\n"},
+		{"replaced block comes back", "top\n" + BeginMarker + "\nold\n" + EndMarker + "\nbottom",
+			func(w string) string { return w + "\nmore" },
+			"top\n" + BeginMarker + "\nold\n" + EndMarker + "\nbottom\nmore"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wd, state, in := setup(t, &fakeFlagger{})
+			p := filepath.Join(wd, "CLAUDE.md")
+			if err := os.WriteFile(p, []byte(tc.orig), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := in.InjectBrief(context.Background(), "CLAUDE.md", brief(rules)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(tc.edit(read(t, p))), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := in.Withdraw(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := read(t, p); got != tc.want {
+				t.Fatalf("withdrawn:\n%q\nwant\n%q", got, tc.want)
+			}
+			if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o640 {
+				t.Fatalf("mode %v, want the original 0640", fi.Mode())
+			}
+			if c, err := Conflicts(state); err != nil || len(c) != 0 {
+				t.Fatalf("conflicts %v %v", c, err)
+			}
+		})
+	}
+}
+
+// When our block was edited or removed it cannot be taken out exactly: the
+// original wins and the agent's version is saved as a conflict.
+func TestAlteredBlockFallsBackToConflict(t *testing.T) {
+	const orig = "orig\n"
+	for _, tc := range []struct {
+		name string
+		edit func(written string) string
+	}{
+		{"edited inside the block", func(w string) string { return strings.Replace(w, "rules", "my rules", 1) }},
+		{"block removed", func(string) string { return "agent rewrote it" }},
+		{"block duplicated", func(w string) string { return w + w }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wd, state, in := setup(t, nil)
+			p := filepath.Join(wd, "CLAUDE.md")
+			_ = os.WriteFile(p, []byte(orig), 0o644)
+			if err := in.InjectBrief(context.Background(), "CLAUDE.md", brief("rules")); err != nil {
+				t.Fatal(err)
+			}
+			agent := tc.edit(read(t, p))
+			_ = os.WriteFile(p, []byte(agent), 0o644)
+			if err := in.Withdraw(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if read(t, p) != orig {
+				t.Fatal("original not restored")
+			}
+			c, err := Conflicts(state)
+			if err != nil || len(c) != 1 || c[0].Path != p || string(c[0].Data) != agent {
+				t.Fatalf("conflicts %+v %v", c, err)
+			}
+			if err := ClearConflicts(state); err != nil {
+				t.Fatal(err)
+			}
+			if c, _ := Conflicts(state); len(c) != 0 {
+				t.Fatal("conflicts not cleared")
+			}
+		})
+	}
+}
+
+func TestCreatedBriefKeepsOnlyAgentContent(t *testing.T) {
+	for _, tc := range []struct {
+		name, add string
+		want      string // "" = file removed
+	}{
+		{"untouched", "", ""},
+		{"whitespace only", "\n\n", ""},
+		{"agent notes", "\n## Notes\nmine\n", "## Notes\nmine\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wd, state, in := setup(t, nil)
+			p := filepath.Join(wd, "AGENTS.md")
+			if err := in.InjectBrief(context.Background(), "AGENTS.md", brief("rules")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.add != "" {
+				_ = os.WriteFile(p, []byte(read(t, p)+tc.add), 0o644)
+			}
+			if err := in.Withdraw(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Fatalf("file left: %q", read(t, p))
+				}
+			} else if got := read(t, p); got != tc.want {
+				t.Fatalf("kept %q, want %q", got, tc.want)
+			}
+			if c, _ := Conflicts(state); len(c) != 0 {
+				t.Fatalf("conflicts %+v", c)
+			}
+		})
+	}
+}
+
+// Files that are not briefs (skills) have no block to strip: an edit is a
+// conflict, and the file goes.
+func TestEditedSkillIsConflict(t *testing.T) {
 	wd, state, in := setup(t, nil)
-	p := filepath.Join(wd, "CLAUDE.md")
-	_ = os.WriteFile(p, []byte("orig"), 0o644)
-	_ = in.InjectBrief(context.Background(), "CLAUDE.md", brief("rules"))
-	_ = os.WriteFile(p, []byte("agent rewrote it"), 0o644)
+	if err := in.WriteFiles(context.Background(), []File{{Rel: "skills/a/SKILL.md", Data: []byte("x")}}); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(wd, "skills", "a", "SKILL.md")
+	_ = os.WriteFile(p, []byte("x, edited"), 0o644)
 	if err := in.Withdraw(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if read(t, p) != "orig" {
-		t.Fatal("original not restored")
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatal("injected skill left")
 	}
-	if got := read(t, filepath.Join(state, "inject", "conflicts", "CLAUDE.md")); got != "agent rewrote it" {
-		t.Fatalf("conflict copy %q", got)
+	if c, _ := Conflicts(state); len(c) != 1 || string(c[0].Data) != "x, edited" {
+		t.Fatalf("conflicts %+v", c)
+	}
+}
+
+func TestUnrender(t *testing.T) {
+	orig := []byte("a\r\nb")
+	w := RenderBrief(orig, "rules")
+	// Located by markers: even an edited block comes out.
+	edited := strings.Replace(string(w), "rules", "changed", 1) + "tail\r\n"
+	got, ok := Unrender([]byte(edited), orig)
+	if !ok || string(got) != "a\r\nb\r\ntail\r\n" {
+		t.Fatalf("Unrender = %q, %v", got, ok)
+	}
+	if got, ok := Unrender(w, orig); !ok || !bytes.Equal(got, orig) {
+		t.Fatalf("Unrender(rendered) = %q, %v", got, ok)
+	}
+	if _, ok := Unrender([]byte("x\n"+BeginMarker+"\nno end\n"), nil); ok {
+		t.Fatal("block without end marker accepted")
+	}
+	if got, ok := Unrender(RenderBrief(nil, "r"), nil); !ok || len(got) != 0 {
+		t.Fatalf("created file: %q %v", got, ok)
+	}
+}
+
+func TestSymlinkedBriefIsFollowed(t *testing.T) {
+	const orig = "# Shared rules\r\nno newline"
+	for _, link := range []string{"AGENTS.md", "./docs/../AGENTS.md"} {
+		t.Run(link, func(t *testing.T) {
+			fl := &fakeFlagger{}
+			wd, state, in := setup(t, fl)
+			target := filepath.Join(wd, "AGENTS.md")
+			lp := filepath.Join(wd, "CLAUDE.md")
+			_ = os.MkdirAll(filepath.Join(wd, "docs"), 0o755)
+			_ = os.WriteFile(target, []byte(orig), 0o600)
+			if err := os.Symlink(link, lp); err != nil {
+				t.Fatal(err)
+			}
+			if err := in.InjectBrief(context.Background(), "CLAUDE.md", brief("rules")); err != nil {
+				t.Fatal(err)
+			}
+			if got := read(t, lp); !strings.HasPrefix(got, orig) || !strings.Contains(got, BeginMarker) {
+				t.Fatalf("brief not visible through the link: %q", got)
+			}
+			if fi, _ := os.Lstat(lp); fi.Mode()&os.ModeSymlink == 0 {
+				t.Fatal("link replaced by a regular file")
+			}
+			if p := in.Paths(); !slices.Equal(p, []string{"AGENTS.md"}) {
+				t.Fatalf("Paths() = %v, want the target", p)
+			}
+			if b := in.Briefs(); !slices.Equal(b, []string{"AGENTS.md"}) {
+				t.Fatalf("Briefs() = %v", b)
+			}
+			if len(fl.calls) != 1 || !slices.Equal(fl.calls[0].paths, []string{"AGENTS.md", "CLAUDE.md"}) {
+				t.Fatalf("skip-worktree calls %+v", fl.calls)
+			}
+			// Next turn: the block is replaced in the target, not stacked.
+			if err := in.InjectBrief(context.Background(), "CLAUDE.md", brief("rules")); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(read(t, target), BeginMarker) != 1 {
+				t.Fatal("block stacked")
+			}
+			// Crash: recovery restores the target byte for byte.
+			if err := Recover(context.Background(), state, fl); err != nil {
+				t.Fatal(err)
+			}
+			if read(t, target) != orig {
+				t.Fatalf("target not restored: %q", read(t, target))
+			}
+			if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
+				t.Fatalf("mode %v", fi.Mode())
+			}
+			if got, _ := os.Readlink(lp); got != link {
+				t.Fatalf("link changed: %q", got)
+			}
+			last := fl.calls[len(fl.calls)-1]
+			if last.on || !slices.Equal(last.paths, []string{"AGENTS.md", "CLAUDE.md"}) {
+				t.Fatalf("skip-worktree not cleared on both: %+v", last)
+			}
+		})
+	}
+}
+
+// With a root (the worktree) above the workdir (a subpath), a brief file may
+// link to a file of the root.
+func TestSymlinkInsideRootFromSubpath(t *testing.T) {
+	root := t.TempDir()
+	wd := filepath.Join(root, "sub")
+	_ = os.MkdirAll(wd, 0o755)
+	_ = os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("root rules\n"), 0o644)
+	_ = os.Symlink("../AGENTS.md", filepath.Join(wd, "CLAUDE.md"))
+	fl := &fakeFlagger{}
+	state := t.TempDir()
+	in, err := Open(context.Background(), wd, state, fl, WithRoot(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := in.InjectBrief(context.Background(), "CLAUDE.md", brief("rules")); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.WriteFiles(context.Background(), []File{{Rel: "skills/x/SKILL.md", Data: []byte("s")}}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"AGENTS.md", "sub/skills/x/SKILL.md", "sub/skills", "sub/skills/x"}
+	if p := in.Paths(); !slices.Equal(p, want) {
+		t.Fatalf("Paths() = %v, want %v", p, want)
+	}
+	if fl.calls[0].dir != root || !slices.Equal(fl.calls[0].paths, []string{"AGENTS.md", "sub/CLAUDE.md"}) {
+		t.Fatalf("skip-worktree calls %+v", fl.calls)
+	}
+	if err := in.Withdraw(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, filepath.Join(root, "AGENTS.md")) != "root rules\n" {
+		t.Fatal("target not restored")
+	}
+	if _, err := os.Stat(filepath.Join(wd, "skills")); !os.IsNotExist(err) {
+		t.Fatal("created dir left")
 	}
 }
 
@@ -264,20 +517,89 @@ func TestRefusesUnsafeTargets(t *testing.T) {
 	wd, _, in := setup(t, nil)
 	outside := t.TempDir()
 	_ = os.WriteFile(filepath.Join(outside, "AGENTS.md"), []byte("elsewhere"), 0o644)
-	_ = os.Symlink(filepath.Join(outside, "AGENTS.md"), filepath.Join(wd, "CLAUDE.md"))
 	_ = os.Symlink(outside, filepath.Join(wd, "linked"))
-	if err := in.InjectBrief(context.Background(), "CLAUDE.md", brief("x")); err == nil {
-		t.Error("symlinked brief file accepted")
+	_ = os.MkdirAll(filepath.Join(wd, "adir"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wd, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(wd, ".git", "config"), []byte("cfg"), 0o644)
+	for _, tc := range []struct{ name, target, msg string }{
+		{"outside", filepath.Join(outside, "AGENTS.md"), "outside the worktree"},
+		{"outside via relative link", "linked/AGENTS.md", "outside the worktree"},
+		{"dangling", "missing.md", "dangling"},
+		{"directory", "adir", "not a regular file"},
+		{"into .git", ".git/config", ".git"},
+		{"loop", "CLAUDE.md", "CLAUDE.md"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(wd, "CLAUDE.md")
+			_ = os.Remove(p)
+			if err := os.Symlink(tc.target, p); err != nil {
+				t.Fatal(err)
+			}
+			err := in.InjectBrief(context.Background(), "CLAUDE.md", brief("x"))
+			if err == nil || !strings.Contains(err.Error(), tc.msg) {
+				t.Fatalf("err = %v, want it to mention %q", err, tc.msg)
+			}
+			if got, _ := os.Readlink(p); got != tc.target {
+				t.Fatal("link touched")
+			}
+		})
 	}
 	for _, rel := range []string{"../x", "/etc/x", "linked/AGENTS.md"} {
 		if err := in.WriteFiles(context.Background(), []File{{Rel: rel, Data: []byte("x")}}); err == nil {
 			t.Errorf("%s accepted", rel)
 		}
 	}
-	if read(t, filepath.Join(outside, "AGENTS.md")) != "elsewhere" {
-		t.Fatal("wrote outside the workdir")
+	if read(t, filepath.Join(outside, "AGENTS.md")) != "elsewhere" || read(t, filepath.Join(wd, ".git", "config")) != "cfg" {
+		t.Fatal("wrote through a refused link")
 	}
 	if err := in.InjectBrief(context.Background(), "CLAUDE.md", arp.Brief{Content: "x", SHA256: strings.Repeat("0", 64)}); err == nil {
 		t.Error("brief digest mismatch accepted")
 	}
+}
+
+// A Withdraw that fails after taking a file back (here: clearing
+// skip-worktree) is retried without stripping again: the agent's kept edits
+// must not turn into conflicts on the second pass.
+func TestWithdrawRetryKeepsAgentEdits(t *testing.T) {
+	for _, tracked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("tracked=%v", tracked), func(t *testing.T) {
+			fl := &failOff{}
+			wd, state, in := setup(t, fl)
+			p := filepath.Join(wd, "CLAUDE.md")
+			if tracked {
+				_ = os.WriteFile(p, []byte("user\n"), 0o644)
+			}
+			if err := in.InjectBrief(context.Background(), "CLAUDE.md", brief("rules")); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(p, []byte("agent notes\n"+read(t, p)), 0o644)
+			want := "agent notes\n"
+			if tracked {
+				want = "agent notes\nuser\n"
+			}
+			fl.fail = true
+			if err := in.Withdraw(context.Background()); err == nil && tracked {
+				t.Fatal("expected the skip-worktree failure")
+			}
+			fl.fail = false
+			if err := Recover(context.Background(), state, fl); err != nil {
+				t.Fatal(err)
+			}
+			if got := read(t, p); got != want {
+				t.Fatalf("after retry %q, want %q", got, want)
+			}
+			if c, _ := Conflicts(state); len(c) != 0 {
+				t.Fatalf("retry produced conflicts: %+v", c)
+			}
+		})
+	}
+}
+
+type failOff struct{ fail bool }
+
+func (f *failOff) SetSkipWorktree(_ context.Context, _ string, _ []string, on bool) error {
+	if f.fail && !on {
+		return errors.New("index.lock exists")
+	}
+	return nil
 }

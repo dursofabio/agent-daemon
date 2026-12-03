@@ -6,7 +6,8 @@
 //
 //	Startup  → crash recovery, before anything else
 //	Prepare  → run folder + lease, linked worktree of the user's checkout,
-//	           brief, skills, MCP config; returns what the driver needs
+//	           brief, skills, MCP config, private TMPDIR; returns what the
+//	           driver needs
 //	Finalize → on every exit: injected files out, uncommitted work saved,
 //	           injected files the agent committed removed from the branch,
 //	           lease released; returns the branch to report. Report it as
@@ -165,6 +166,10 @@ type Config struct {
 	// private home inside the run folder. Default: codex → CODEX_HOME.
 	// Providers without an entry keep the user's own configuration.
 	ProviderHomeEnv map[string]string
+	// TempRoot is where the per-run temporary directories (Run.TempDir) are
+	// created; default layout.ShortTempBase(), short enough for Unix socket
+	// paths (lesson 20).
+	TempRoot string
 	// LeaseWait bounds the wait for a busy run folder; default DefaultLeaseWait.
 	LeaseWait time.Duration
 	Logger    *slog.Logger
@@ -181,6 +186,8 @@ type Manager struct {
 	log    *slog.Logger
 	now    func() time.Time
 	id     worktree.Identity
+	// tempRoot is the canonical Config.TempRoot.
+	tempRoot string
 }
 
 // New builds a Manager. It creates the layout root and the skill cache dir.
@@ -212,6 +219,15 @@ func New(cfg Config) (*Manager, error) {
 	}
 	if m.cfg.ProviderHomeEnv == nil {
 		m.cfg.ProviderHomeEnv = map[string]string{"codex": "CODEX_HOME"}
+	}
+	if m.tempRoot = cfg.TempRoot; m.tempRoot == "" {
+		m.tempRoot = layout.ShortTempBase()
+	}
+	if !filepath.IsAbs(m.tempRoot) {
+		return nil, fmt.Errorf("workspace: TempRoot %q is not absolute", m.tempRoot)
+	}
+	if c, err := filepath.EvalSymlinks(m.tempRoot); err == nil {
+		m.tempRoot = c
 	}
 	l, err := layout.New(cfg.Root)
 	if err != nil {

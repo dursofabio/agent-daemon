@@ -108,9 +108,15 @@ type Result struct {
 	Resume           ResumeOutcome `json:"resume"`
 	Usage            Usage         `json:"usage,omitempty"`
 	ToolCallsStarted int           `json:"tool_calls_started"`
-	ExitCode         int           `json:"exit_code"`
-	Duration         time.Duration `json:"duration"`
-	EventsDropped    int64         `json:"events_dropped"`
+	// ProviderNetworkError: the run ended on an error of the provider API or
+	// the network (overload, 5xx, connection, timeout). FailureReason is
+	// FailureProviderNetwork (retryable) only when no tool call had started;
+	// otherwise it stays FailureAgentError, because a retry from scratch
+	// would repeat the tools' side effects (lesson 14).
+	ProviderNetworkError bool          `json:"provider_network_error,omitempty"`
+	ExitCode             int           `json:"exit_code"`
+	Duration             time.Duration `json:"duration"`
+	EventsDropped        int64         `json:"events_dropped"`
 }
 
 // PermissionRequest is a tool call the agent wants to run.

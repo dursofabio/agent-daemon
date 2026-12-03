@@ -397,6 +397,19 @@ Questa sezione descrive cosa deve garantire **qualsiasi** server che implementa 
 46. Un outbox che crasha fra fsync e rename lascia l'unica copia nel file temporaneo: all'avvio si adotta, non si cancella.
 47. Mai segnalare un gruppo di processi dopo aver raccolto il leader: il numero del gruppo può essere riassegnato a un processo estraneo. Si rileva l'uscita senza raccogliere (`waitid` con `WNOWAIT`), si chiudono i processi rimasti e solo dopo si raccoglie il leader.
 
+**Discovery e versioni**
+48. La shell di login risolve il CLI solo neutralizzando alias e funzioni omonimi, leggendo la risposta fra marker univoci e accettando solo path assoluti con cartella canonicalizzata.
+49. Un CLI trovato tramite la shell di login può girare solo con il PATH di quella shell (l'interprete nello shebang): sonda e run lo esportano.
+50. Una sonda fallita rende il runtime "sconosciuto": diventa non disponibile solo dopo più fallimenti consecutivi.
+51. Un errore di rete o del provider si ritenta solo se nessun tool è partito, contando anche un `tool_use` solo iniziato in streaming.
+52. Il 429 vale come errore di rete solo dal campo strutturato: dal testo un limite d'uso sembrerebbe un errore transitorio.
+
+**Brief e file temporanei**
+53. Un `CLAUDE.md` che è un symlink si segue solo se punta a un file regolare dentro la worktree (mai fuori, mai in `.git`): si scrive e si ripristina il target, il link resta intatto.
+54. Le modifiche dell'agente al file del brief sono lavoro suo: al ritiro si toglie solo il nostro blocco; se il blocco è stato alterato si ripristina l'originale e la versione dell'agente va in un ref nascosto.
+55. Un ritiro ripetuto dopo un errore non deve rifare lo strip: vedrebbe la versione dell'agente senza blocco e la tratterebbe come conflitto.
+56. Ogni run ha un `TMPDIR` privato e corto (socket ≤ 104 byte), legato per nome alla cartella della run e rimosso solo tenendo il lock della cartella.
+
 ---
 
 ## 9. Decisioni aperte

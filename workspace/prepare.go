@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path"
 	"path/filepath"
 	"sync"
 	"time"
@@ -53,8 +52,12 @@ type Run struct {
 	// workdir); "" when the assignment has no MCP servers.
 	MCPConfigFile string
 	// Env holds the variables the workspace gives the agent: the run token
-	// (RunTokenEnv) and, for some providers, their private home.
+	// (RunTokenEnv), the private temporary directory (TMPDIR, TMP, TEMP)
+	// and, for some providers, their private home.
 	Env map[string]string
+	// TempDir is the run's private temporary directory (0700) under a short
+	// base (Config.TempRoot), removed by Finalize.
+	TempDir string
 	// Branch is the branch to report in complete/fail/cancel-ack.
 	Branch string
 	// Baseline and StartHead: the agent's work in this run is
@@ -198,7 +201,9 @@ func (m *Manager) prepare(ctx context.Context, in PrepareInput) (_ *Run, err err
 		return nil, err
 	}
 
-	if run.inj, err = inject.Open(ctx, p.Workdir, dir.StateDir(), m.git); err != nil {
+	// Rooted at the worktree: a symlinked brief file may point anywhere in
+	// it, and the injector's paths are worktree-root-relative.
+	if run.inj, err = inject.Open(ctx, p.Workdir, dir.StateDir(), m.git, inject.WithRoot(p.Dir)); err != nil {
 		return nil, err
 	}
 	if a.Brief.Content != "" {
@@ -217,9 +222,10 @@ func (m *Manager) prepare(ctx context.Context, in PrepareInput) (_ *Run, err err
 			return nil, err
 		}
 	}
-	if run.rec.Created, run.rec.Modified, err = m.classify(ctx, p, run.rec.Prefix, run.inj.Paths()); err != nil {
+	if run.rec.Created, run.rec.Modified, err = m.classify(ctx, p, run.inj.Paths()); err != nil {
 		return nil, err
 	}
+	run.rec.Briefs = run.inj.Briefs()
 	if err := m.saveRecord(dir, run.rec); err != nil {
 		return nil, err
 	}
@@ -234,7 +240,14 @@ func (m *Manager) prepare(ctx context.Context, in PrepareInput) (_ *Run, err err
 		}
 	}
 
-	run.Env = map[string]string{}
+	if err := m.removeTempDirs(dir); err != nil {
+		m.log.Warn("workspace: removing old temporary directories", "dir", dir.Path, "err", err)
+	}
+	if run.TempDir, err = m.makeTempDir(dir); err != nil {
+		return nil, err
+	}
+
+	run.Env = map[string]string{"TMPDIR": run.TempDir, "TMP": run.TempDir, "TEMP": run.TempDir}
 	if a.RunToken.Value != "" {
 		run.Env[RunTokenEnv] = a.RunToken.Value
 	}
@@ -315,19 +328,18 @@ func isWorktree(dir string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// classify splits the injected files (workdir-relative) into those created
-// by the injector (absent at the start head) and the tracked ones it
-// modified. Both are returned worktree-root-relative; directories are
-// skipped (excluding a directory would also exclude the agent's own files in
-// it).
-func (m *Manager) classify(ctx context.Context, p *worktree.Prepared, prefix string, paths []string) (created, modified []string, err error) {
+// classify splits the injected files (worktree-root-relative, as the
+// injector reports them) into those created by the injector (absent at the
+// start head) and the tracked ones it modified. Directories are skipped
+// (excluding a directory would also exclude the agent's own files in it).
+func (m *Manager) classify(ctx context.Context, p *worktree.Prepared, paths []string) (created, modified []string, err error) {
 	var files []string
 	for _, rel := range paths {
-		fi, err := os.Lstat(filepath.Join(p.Workdir, filepath.FromSlash(rel)))
+		fi, err := os.Lstat(filepath.Join(p.Dir, filepath.FromSlash(rel)))
 		if err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
-		files = append(files, path.Join(prefix, rel))
+		files = append(files, rel)
 	}
 	if len(files) == 0 {
 		return nil, nil, nil
@@ -395,6 +407,9 @@ func (r *Run) unwind(ctx context.Context, p *worktree.Prepared) error {
 		}
 	}
 	removeMCPFiles(r.Dir)
+	if err := r.m.removeTempDirs(r.Dir); err != nil {
+		errs = append(errs, err)
+	}
 	if p != nil && !p.Reused {
 		if err := r.m.wt.Remove(ctx, p.RepoTop, p.Dir); err != nil {
 			errs = append(errs, err)

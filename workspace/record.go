@@ -39,7 +39,11 @@ type record struct {
 	// worktree-root-relative and slash-separated.
 	Created []string `json:"created,omitempty"`
 	// Modified lists tracked files the injector changed (the brief file).
-	Modified  []string  `json:"modified,omitempty"`
+	Modified []string `json:"modified,omitempty"`
+	// Briefs lists the brief files among Created and Modified (the target
+	// when the brief file is a symlink): the agent's own content in them is
+	// its work, only the daemon's block is kept off the branch.
+	Briefs    []string  `json:"briefs,omitempty"`
 	Finalized bool      `json:"finalized"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
